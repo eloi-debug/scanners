@@ -1,0 +1,24 @@
+# dependencies
+node_modules/
+**/node_modules/
+
+# env / secrets
+.env
+**/.env
+!.env.example
+**/.env.example
+
+# state / cache / logs
+.cache/
+**/.cache/
+**/.heartbeat
+**/data/
+**/*.log
+**/.alerted-*.json
+**/seen.json
+
+# editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp

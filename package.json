@@ -1,0 +1,14 @@
+{
+  "name": "federated-multichain-scanners",
+  "version": "0.1.0",
+  "description": "Federated per-chain token scanners (Base, BSC, Hyperliquid, TON, Tron) sharing a common utility layer.",
+  "private": true,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "monitor": "node monitor.js",
+    "test:shared": "node -e \"const s=require('./shared'); console.log('shared exports:', Object.keys(s).sort().join(', '));\""
+  },
+  "license": "UNLICENSED"
+}

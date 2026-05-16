@@ -1,0 +1,14 @@
+{
+  "name": "scanner-shared",
+  "version": "0.1.0",
+  "description": "Shared utilities for federated multi-chain token scanners (Base, BSC, Hyperliquid, TON, Tron).",
+  "main": "index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test:load": "node -e \"const s = require('./'); console.log('exports:', Object.keys(s).sort().join(', '));\""
+  },
+  "license": "UNLICENSED",
+  "private": true
+}
