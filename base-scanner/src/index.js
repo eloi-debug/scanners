@@ -1,0 +1,116 @@
+'use strict';
+
+/**
+ * index.js — Base scanner entrypoint.
+ *
+ * Wires together:
+ *   - config      : env + thresholds
+ *   - storage     : seen / pending JSON store
+ *   - heartbeat   : liveness file for monitor.js
+ *   - listener    : WS subscriptions to 3 factories
+ *   - pipeline    : filter → enrich → score → alert
+ *   - dispatcher  : Telegram delivery (chain channel + high-conviction master)
+ *
+ * Exit codes:
+ *   0 — clean shutdown via SIGTERM/SIGINT
+ *   1 — fatal startup error (missing env, etc.)
+ */
+
+const config = require('./config');
+const { Storage }     = require('./storage');
+const { Heartbeat }   = require('./heartbeat');
+const { BaseListener } = require('./listener');
+const { Pipeline }    = require('./pipeline');
+const { createDispatcher } = require('../../shared/highConviction');
+const { sendText }    = require('../../shared/telegram');
+const { createLogger } = require('../../shared/logger');
+
+const log = createLogger('base-scanner');
+
+let storage, heartbeat, listener, pipeline;
+let shuttingDown = false;
+
+async function main() {
+  log.info('starting base-scanner', {
+    chainId: config.chainId,
+    dryRun : config.dryRun,
+    thresholds: config.thresholds,
+  });
+
+  // 1. Storage
+  storage = new Storage({
+    filePath     : config.paths.seenJson,
+    cooldownHours: config.cooldownHours,
+  });
+  storage.load();
+
+  // 2. Heartbeat
+  heartbeat = new Heartbeat({ filePath: config.paths.heartbeat, chain: config.chain });
+  heartbeat.start();
+
+  // 3. Dispatcher (telegram)
+  const dispatcher = createDispatcher({
+    chainChatId  : config.baseChatId,
+    masterChatId : config.highConvictionChatId,
+    threshold    : config.highConvictionThreshold,
+    botToken     : config.telegramBotToken,
+  });
+
+  // 4. Pipeline
+  pipeline = new Pipeline({
+    config,
+    storage,
+    dispatch: dispatcher,
+  });
+  pipeline.start();
+
+  // 5. Listener
+  listener = new BaseListener({
+    alchemyApiKey: config.alchemyApiKey,
+    factories    : config.factories,
+  });
+  listener.on('pool', (evt) => pipeline.onPool(evt));
+  listener.on('connected',    () => log.info('listener connected'));
+  listener.on('disconnected', (info) => log.warn('listener disconnected', info));
+  listener.start();
+
+  // 6. Status ping (best-effort — does not block startup)
+  try {
+    if (!config.dryRun) {
+      await sendText(config.baseChatId,
+        `🔵 Base scanner online (${new Date().toISOString()}, thresholds: liq≥$${config.thresholds.minLiquidityUsd}, vol≥$${config.thresholds.minVolume5mUsd}, age≤${config.thresholds.maxAgeMinutes}m)`,
+        { botToken: config.telegramBotToken });
+    }
+  } catch (err) {
+    log.warn('startup ping failed', { error: err.message });
+  }
+
+  log.info('base-scanner ready');
+}
+
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log.info('shutting down', { signal });
+  try { if (listener)  listener.stop(); }   catch (err) { log.warn('listener stop', { error: err.message }); }
+  try { if (pipeline)  pipeline.stop(); }   catch (err) { log.warn('pipeline stop', { error: err.message }); }
+  try { if (heartbeat) heartbeat.stop(); }  catch (err) { log.warn('heartbeat stop', { error: err.message }); }
+  try { if (storage)   storage.stop(); }    catch (err) { log.warn('storage stop',  { error: err.message }); }
+  // Give pending IO 2s to drain
+  setTimeout(() => process.exit(0), 2_000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT',  () => shutdown('SIGINT'));
+process.on('uncaughtException', (err) => {
+  log.error('uncaughtException', { error: err.message, stack: err.stack });
+  shutdown('uncaughtException');
+});
+process.on('unhandledRejection', (reason) => {
+  log.error('unhandledRejection', { reason: reason && reason.message ? reason.message : String(reason) });
+});
+
+main().catch((err) => {
+  log.error('fatal startup error', { error: err.message, stack: err.stack });
+  process.exit(1);
+});

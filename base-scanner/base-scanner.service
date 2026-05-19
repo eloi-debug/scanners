@@ -1,0 +1,27 @@
+[Unit]
+Description=Base chain low-cap token scanner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agencyboldsights
+WorkingDirectory=/home/agencyboldsights/scanners/base-scanner
+EnvironmentFile=/home/agencyboldsights/scanners/base-scanner/.env
+ExecStart=/usr/bin/node src/index.js
+Restart=on-failure
+RestartSec=10
+StandardOutput=append:/var/log/base-scanner.log
+StandardError=append:/var/log/base-scanner.log
+
+# Resource safety — kill the process if it balloons past 256MB
+MemoryMax=256M
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/agencyboldsights/scanners /var/log
+
+[Install]
+WantedBy=multi-user.target

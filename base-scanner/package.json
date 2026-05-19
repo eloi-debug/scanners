@@ -1,0 +1,22 @@
+{
+  "name": "base-scanner",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Base chain (8453) low-cap token scanner — Aerodrome v2 + Slipstream + Uniswap v3",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "DRY_RUN=1 node src/index.js",
+    "test:config": "node -e \"require('./src/config'); console.log('[TEST] Config OK');\"",
+    "test:enricher": "node scripts/test-enricher.js",
+    "test:listener": "node scripts/test-listener.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "ws": "^8.18.0"
+  },
+  "license": "UNLICENSED"
+}
