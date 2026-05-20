@@ -87,7 +87,11 @@ class BaseListener extends EventEmitter {
     const delay = this.reconnectMs;
     this.reconnectMs = Math.min(this.reconnectMs * 2, RECONNECT_MAX_MS);
     this.log.warn('reconnecting', { delayMs: delay });
-    setTimeout(() => this._connect(), delay).unref();
+    // Critical: DO NOT .unref() this timer. While the WS is closed, this is
+    // the only timer keeping the event loop alive. If we unref(), Node will
+    // decide there is nothing to do and exit the process — which is what
+    // happened on 2026-05-19 (clean exit during a 1006 disconnect).
+    setTimeout(() => this._connect(), delay);
   }
 
   _handleClose(code, reason) {

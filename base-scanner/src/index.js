@@ -29,6 +29,7 @@ const log = createLogger('base-scanner');
 
 let storage, heartbeat, listener, pipeline;
 let shuttingDown = false;
+let keepAlive   = null;
 
 async function main() {
   log.info('starting base-scanner', {
@@ -85,6 +86,12 @@ async function main() {
     log.warn('startup ping failed', { error: err.message });
   }
 
+  // Belt-and-suspenders: ensure the event loop NEVER drains while we're alive.
+  // Every other timer in the process is .unref()'d for clean shutdown — this
+  // one is intentionally ref'd so the process can't silently exit (as it did
+  // on 2026-05-19 during a WS 1006 disconnect window).
+  keepAlive = setInterval(() => { /* heartbeat */ }, 60_000);
+
   log.info('base-scanner ready');
 }
 
@@ -92,6 +99,7 @@ async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   log.info('shutting down', { signal });
+  if (keepAlive) { clearInterval(keepAlive); keepAlive = null; }
   try { if (listener)  listener.stop(); }   catch (err) { log.warn('listener stop', { error: err.message }); }
   try { if (pipeline)  pipeline.stop(); }   catch (err) { log.warn('pipeline stop', { error: err.message }); }
   try { if (heartbeat) heartbeat.stop(); }  catch (err) { log.warn('heartbeat stop', { error: err.message }); }

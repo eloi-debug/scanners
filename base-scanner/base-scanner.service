@@ -9,8 +9,17 @@ User=agencyboldsights
 WorkingDirectory=/home/agencyboldsights/scanners/base-scanner
 EnvironmentFile=/home/agencyboldsights/scanners/base-scanner/.env
 ExecStart=/usr/bin/node src/index.js
-Restart=on-failure
+
+# Restart=always covers ALL exits (success, failure, signal). on-failure does
+# NOT cover code=0 exits — which is what happened on 2026-05-19 when the WS
+# closed cleanly during the listener's reconnect window. The process exited
+# code=0 and systemd correctly did nothing. always restarts on anything.
+Restart=always
 RestartSec=10
+
+# Never give up. With 10s restart delay, worst case is 1 restart every 10s
+# during a sustained outage — negligible CPU, much better than dying silently.
+StartLimitIntervalSec=0
 StandardOutput=append:/var/log/base-scanner.log
 StandardError=append:/var/log/base-scanner.log
 

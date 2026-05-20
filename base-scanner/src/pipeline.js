@@ -137,7 +137,7 @@ class Pipeline {
     });
 
     if (!enr.ok) {
-      this.log.debug('enrichment miss', { pool, reason: enr.reason });
+      this.log.info('reject: enrichment miss', { pool, reason: enr.reason });
       return;
     }
 
@@ -169,8 +169,8 @@ class Pipeline {
     const security = await goPlusCheck(this.config.chainId, tokenAddress);
     const flags = [];
     if (security && !security.error) {
-      if (security.isHoneypot)       { this.log.info('honeypot — skipping', { tokenAddress }); return; }
-      if (security.sellTax > 10)     { this.log.info('high sell tax — skipping', { tokenAddress, sellTax: security.sellTax }); return; }
+      if (security.isHoneypot)       { this.log.info('reject: honeypot', { tokenAddress, symbol: enr.symbol }); return; }
+      if (security.sellTax > 10)     { this.log.info('reject: sell tax > 10%', { tokenAddress, symbol: enr.symbol, sellTax: security.sellTax }); return; }
       if (security.buyTax > 10)      flags.push(`buy tax ${security.buyTax}%`);
       if (security.sellTax > 5)      flags.push(`sell tax ${security.sellTax}%`);
       if (security.isMintable)       flags.push('mintable');
@@ -187,13 +187,13 @@ class Pipeline {
     // history. If we can't resolve, score will be neutral 12.
     const deployer = await analyzeDeployer(this.config.chainId, tokenAddress);
     if (deployer.ageDays !== null && deployer.ageDays < t.minDeployerAgeDays) {
-      this.log.info('deployer too young — skipping', {
-        tokenAddress, ageDays: deployer.ageDays, floor: t.minDeployerAgeDays,
+      this.log.info('reject: deployer too young', {
+        tokenAddress, symbol: enr.symbol, ageDays: deployer.ageDays, floor: t.minDeployerAgeDays,
       });
       return;
     }
     if (deployer.hasRugHistory) {
-      this.log.info('deployer rug history — skipping', { tokenAddress });
+      this.log.info('reject: deployer rug history', { tokenAddress, symbol: enr.symbol });
       return;
     }
 
@@ -239,8 +239,14 @@ class Pipeline {
       return;
     }
 
-    this.log.info('alert', {
-      symbol: alert.symbol, riskScore: alert.riskScore, pool,
+    this.log.info('PASS → dispatching alert', {
+      symbol      : alert.symbol,
+      riskScore   : alert.riskScore,
+      liquidityUsd: alert.liquidityUsd,
+      volume5mUsd : alert.volume5mUsd,
+      txns5m      : alert.txns5m,
+      ageMinutes  : alert.ageMinutes,
+      pool,
     });
     await this.dispatch(alert);
   }
