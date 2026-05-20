@@ -3,6 +3,12 @@ Description=Base chain low-cap token scanner
 After=network-online.target
 Wants=network-online.target
 
+# Never rate-limit restarts. With Restart=always + RestartSec=10, worst case
+# during a sustained outage is one restart every 10s — negligible CPU, much
+# better than systemd giving up and leaving the scanner dead.
+# (Must live in [Unit], not [Service] — systemd ignores it otherwise.)
+StartLimitIntervalSec=0
+
 [Service]
 Type=simple
 User=agencyboldsights
@@ -17,9 +23,6 @@ ExecStart=/usr/bin/node src/index.js
 Restart=always
 RestartSec=10
 
-# Never give up. With 10s restart delay, worst case is 1 restart every 10s
-# during a sustained outage — negligible CPU, much better than dying silently.
-StartLimitIntervalSec=0
 StandardOutput=append:/var/log/base-scanner.log
 StandardError=append:/var/log/base-scanner.log
 
