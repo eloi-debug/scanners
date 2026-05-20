@@ -19,15 +19,16 @@
 const config = require('./config');
 const { Storage }     = require('./storage');
 const { Heartbeat }   = require('./heartbeat');
-const { BaseListener } = require('./listener');
-const { Pipeline }    = require('./pipeline');
+const { BaseListener }      = require('./listener');
+const { LiquidityWatcher }  = require('./liquidityWatcher');
+const { Pipeline }          = require('./pipeline');
 const { createDispatcher } = require('../../shared/highConviction');
 const { sendText }    = require('../../shared/telegram');
 const { createLogger } = require('../../shared/logger');
 
 const log = createLogger('base-scanner');
 
-let storage, heartbeat, listener, pipeline;
+let storage, heartbeat, listener, pipeline, watcher;
 let shuttingDown = false;
 let keepAlive   = null;
 
@@ -65,12 +66,21 @@ async function main() {
   });
   pipeline.start();
 
-  // 5. Listener
+  // 5. Liquidity watcher (sits between listener and pipeline)
+  watcher = new LiquidityWatcher({ alchemyApiKey: config.alchemyApiKey });
+  watcher.on('ready', (payload) => pipeline.onLiquidityReady(payload));
+  watcher.on('expired', ({ pool }) => log.info('watch expired (no liquidity)', { pool }));
+  watcher.start();
+
+  // 6. Listener — routes events through pipeline.prepareForWatch → watcher.
   listener = new BaseListener({
     alchemyApiKey: config.alchemyApiKey,
     factories    : config.factories,
   });
-  listener.on('pool', (evt) => pipeline.onPool(evt));
+  listener.on('pool', async (evt) => {
+    const payload = pipeline.prepareForWatch(evt);
+    if (payload) await watcher.watch(payload.pool, payload);
+  });
   listener.on('connected',    () => log.info('listener connected'));
   listener.on('disconnected', (info) => log.warn('listener disconnected', info));
   listener.start();
@@ -100,10 +110,11 @@ async function shutdown(signal) {
   shuttingDown = true;
   log.info('shutting down', { signal });
   if (keepAlive) { clearInterval(keepAlive); keepAlive = null; }
-  try { if (listener)  listener.stop(); }   catch (err) { log.warn('listener stop', { error: err.message }); }
-  try { if (pipeline)  pipeline.stop(); }   catch (err) { log.warn('pipeline stop', { error: err.message }); }
+  try { if (listener)  listener.stop(); }   catch (err) { log.warn('listener stop',  { error: err.message }); }
+  try { if (watcher)   watcher.stop(); }    catch (err) { log.warn('watcher stop',   { error: err.message }); }
+  try { if (pipeline)  pipeline.stop(); }   catch (err) { log.warn('pipeline stop',  { error: err.message }); }
   try { if (heartbeat) heartbeat.stop(); }  catch (err) { log.warn('heartbeat stop', { error: err.message }); }
-  try { if (storage)   storage.stop(); }    catch (err) { log.warn('storage stop',  { error: err.message }); }
+  try { if (storage)   storage.stop(); }    catch (err) { log.warn('storage stop',   { error: err.message }); }
   // Give pending IO 2s to drain
   setTimeout(() => process.exit(0), 2_000).unref();
 }

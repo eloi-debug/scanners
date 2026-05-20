@@ -37,9 +37,8 @@ class Pipeline {
   }
 
   start() {
-    // Re-check pending entries every 10s. Most pools will be evaluated on the
-    // first tick after their 90s delay elapses.
-    this.tickTimer = setInterval(() => this._tick(), 10_000).unref();
+    // No tick loop needed — evaluations are now scheduled directly by the
+    // liquidity watcher's `ready` event. Kept for API symmetry.
   }
 
   stop() {
@@ -49,9 +48,10 @@ class Pipeline {
   // ─── Stage 1: quick filter (synchronous) ─────────────────────────────────
   /**
    * Called by the listener for each new pool event.
-   * Decides if the pool is worth queueing for a later full evaluation.
+   * Decides if the pool is worth handing to the liquidity watcher.
+   * Returns the prepared payload for the watcher (or null to drop).
    */
-  onPool(evt) {
+  prepareForWatch(evt) {
     const { token0, token1, pool, variant, stable, fee, txHash, blockNumber, detectedAt } = evt;
 
     const t0 = (token0 || '').toLowerCase();
@@ -79,10 +79,11 @@ class Pipeline {
     const seenKey = `${p}:${tokenAddress}`;
     if (this.storage.hasSeen(seenKey)) {
       this.log.debug('already seen', { seenKey });
-      return;
+      return null;
     }
+    this.storage.markSeen(seenKey);
 
-    const queued = this.storage.addPending(seenKey, {
+    const payload = {
       pool: p,
       tokenAddress,
       quoteAddress,
@@ -92,40 +93,33 @@ class Pipeline {
       txHash,
       blockNumber,
       detectedAt,
+      seenKey,
+    };
+    this.log.info('watching for liquidity', {
+      variant, pool: p, tokenAddress, quoteAddress,
     });
-    if (queued) {
-      this.log.info('queued for eval', {
-        variant, pool: p, tokenAddress, quoteAddress,
-      });
-    }
+    return payload;
   }
 
-  // ─── Stage 2: due-evaluation tick (async) ────────────────────────────────
-  async _tick() {
-    if (this.tickInFlight) return;
-    this.tickInFlight = true;
-    try {
-      const due = this.storage.duePending(this.config.evaluationDelayMs);
-      for (const [key, payload] of due) {
-        // Move out of pending FIRST so a long-running eval doesn't get
-        // re-issued by the next tick.
-        this.storage.removePending(key);
-        // Mark seen up front — we never re-evaluate this pair.
-        this.storage.markSeen(key);
-        try {
-          await this._evaluate(payload);
-        } catch (err) {
-          this.log.error('evaluation failed', {
-            pool: payload.pool, tokenAddress: payload.tokenAddress, error: err.message,
-          });
-        }
+  /**
+   * Called by the liquidity watcher once a pool has confirmed on-chain
+   * liquidity. Wait briefly for DEX Screener to index, then evaluate.
+   */
+  async onLiquidityReady(payload) {
+    // DEX Screener typically lags on-chain by 30-90s. Give it a short buffer.
+    const indexerLagMs = 30_000;
+    setTimeout(async () => {
+      try {
+        await this._evaluate(payload);
+      } catch (err) {
+        this.log.error('evaluation failed', {
+          pool: payload.pool, tokenAddress: payload.tokenAddress, error: err.message,
+        });
       }
-    } finally {
-      this.tickInFlight = false;
-    }
+    }, indexerLagMs).unref();
   }
 
-  // ─── Stage 3: full evaluation ────────────────────────────────────────────
+  // ─── Stage 2: full evaluation (called by watcher → onLiquidityReady) ────
   async _evaluate(payload) {
     const { pool, tokenAddress, quoteAddress, variant } = payload;
     const t = this.config.thresholds;
