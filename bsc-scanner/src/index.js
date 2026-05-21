@@ -1,0 +1,139 @@
+'use strict';
+
+/**
+ * index.js — BSC scanner entrypoint.
+ *
+ * Wires together:
+ *   - config     : env + thresholds
+ *   - storage    : seen / pending JSON store
+ *   - heartbeat  : liveness file for monitor.js
+ *   - listener   : WS subscriptions to PancakeSwap v2 + v3 factories
+ *   - watcher    : on-chain liquidity watcher (5min window, 30s ticks)
+ *   - pipeline   : filter → enrich → score → alert
+ *   - dispatcher : Telegram delivery (BSC channel + high-conviction master)
+ *
+ * Exit codes:
+ *   0 — clean shutdown via SIGTERM/SIGINT
+ *   1 — fatal startup error (missing env, etc.)
+ */
+
+const config              = require('./config');
+const { Storage }         = require('./storage');
+const { Heartbeat }       = require('./heartbeat');
+const { BscListener }     = require('./listener');
+const { LiquidityWatcher } = require('./liquidityWatcher');
+const { Pipeline }        = require('./pipeline');
+const { createDispatcher } = require('../../shared/highConviction');
+const { sendText }        = require('../../shared/telegram');
+const { createLogger }    = require('../../shared/logger');
+
+const log = createLogger('bsc-scanner');
+
+let storage, heartbeat, listener, pipeline, watcher;
+let shuttingDown = false;
+let keepAlive    = null;
+
+async function main() {
+  log.info('starting bsc-scanner', {
+    chainId   : config.chainId,
+    dryRun    : config.dryRun,
+    thresholds: config.thresholds,
+  });
+
+  // 1. Storage
+  storage = new Storage({
+    filePath     : config.paths.seenJson,
+    cooldownHours: config.cooldownHours,
+  });
+  storage.load();
+
+  // 2. Heartbeat
+  heartbeat = new Heartbeat({ filePath: config.paths.heartbeat, chain: config.chain });
+  heartbeat.start();
+
+  // 3. Dispatcher (telegram)
+  const dispatcher = createDispatcher({
+    chainChatId  : config.bscChatId,
+    masterChatId : config.highConvictionChatId,
+    threshold    : config.highConvictionThreshold,
+    botToken     : config.telegramBotToken,
+  });
+
+  // 4. Pipeline
+  pipeline = new Pipeline({
+    config,
+    storage,
+    dispatch: dispatcher,
+  });
+  pipeline.start();
+
+  // 5. Liquidity watcher (sits between listener and pipeline)
+  watcher = new LiquidityWatcher({
+    alchemyApiKey  : config.alchemyApiKey,
+    watchWindowMs  : config.watcher.watchWindowMs,
+    watchIntervalMs: config.watcher.watchIntervalMs,
+    timeoutMs      : config.watcher.timeoutMs,
+  });
+  watcher.on('ready',   (payload)        => pipeline.onLiquidityReady(payload));
+  watcher.on('expired', ({ pool })       => log.info('watch expired (no liquidity)', { pool }));
+  watcher.start();
+
+  // 6. Listener — routes events through pipeline.prepareForWatch → watcher.
+  listener = new BscListener({
+    alchemyApiKey: config.alchemyApiKey,
+    factories    : config.factories,
+  });
+  listener.on('pool', async (evt) => {
+    const payload = pipeline.prepareForWatch(evt);
+    if (payload) await watcher.watch(payload.pool, payload);
+  });
+  listener.on('connected',    ()     => log.info('listener connected'));
+  listener.on('disconnected', (info) => log.warn('listener disconnected', info));
+  listener.start();
+
+  // 7. Status ping (best-effort)
+  try {
+    if (!config.dryRun) {
+      await sendText(config.bscChatId,
+        `🟡 BSC scanner online (${new Date().toISOString()}, thresholds: liq≥$${config.thresholds.minLiquidityUsd}, vol≥$${config.thresholds.minVolume5mUsd}, age≤${config.thresholds.maxAgeMinutes}m)`,
+        { botToken: config.telegramBotToken });
+    }
+  } catch (err) {
+    log.warn('startup ping failed', { error: err.message });
+  }
+
+  // Belt-and-suspenders ref'd timer — same pattern as base-scanner (see
+  // commit 83d9e65). Prevents the process from silently exiting during a
+  // WS disconnect window.
+  keepAlive = setInterval(() => { /* heartbeat */ }, 60_000);
+
+  log.info('bsc-scanner ready');
+}
+
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log.info('shutting down', { signal });
+  if (keepAlive) { clearInterval(keepAlive); keepAlive = null; }
+  try { if (listener)  listener.stop(); }  catch (err) { log.warn('listener stop',  { error: err.message }); }
+  try { if (watcher)   watcher.stop(); }   catch (err) { log.warn('watcher stop',   { error: err.message }); }
+  try { if (pipeline)  pipeline.stop(); }  catch (err) { log.warn('pipeline stop',  { error: err.message }); }
+  try { if (heartbeat) heartbeat.stop(); } catch (err) { log.warn('heartbeat stop', { error: err.message }); }
+  try { if (storage)   storage.stop(); }   catch (err) { log.warn('storage stop',   { error: err.message }); }
+  setTimeout(() => process.exit(0), 2_000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT',  () => shutdown('SIGINT'));
+process.on('uncaughtException', (err) => {
+  log.error('uncaughtException', { error: err.message, stack: err.stack });
+  shutdown('uncaughtException');
+});
+process.on('unhandledRejection', (reason) => {
+  log.error('unhandledRejection', { reason: reason && reason.message ? reason.message : String(reason) });
+});
+
+main().catch((err) => {
+  log.error('fatal startup error', { error: err.message, stack: err.stack });
+  process.exit(1);
+});

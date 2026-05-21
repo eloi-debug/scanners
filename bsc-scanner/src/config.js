@@ -1,0 +1,117 @@
+'use strict';
+
+/**
+ * config.js — BSC scanner configuration.
+ *
+ * PDF thresholds for BSC (chainId 56):
+ *   - age ≤30m
+ *   - liquidity ≥$10k
+ *   - 5m volume ≥$1k, 5m tx ≥15
+ *   - LP-lock ≥80% (locked + burned, via GoPlus is_locked flag — see pipeline.js)
+ *   - sell_tax ≤5%
+ *   - top10 holders <50%
+ *   - quote token must be WBNB/USDT/BUSD
+ *   - deployer wallet age ≥30 days
+ */
+
+require('dotenv').config();
+
+const path = require('path');
+
+function requireEnv(name) {
+  const v = process.env[name];
+  if (v == null || v === '') throw new Error(`[config] missing required env var: ${name}`);
+  return v;
+}
+function intEnv(name, def) {
+  const v = process.env[name];
+  if (v == null || v === '') return def;
+  const n = parseInt(v, 10);
+  if (!Number.isFinite(n)) throw new Error(`[config] ${name} not int: "${v}"`);
+  return n;
+}
+function floatEnv(name, def) {
+  const v = process.env[name];
+  if (v == null || v === '') return def;
+  const n = parseFloat(v);
+  if (!Number.isFinite(n)) throw new Error(`[config] ${name} not number: "${v}"`);
+  return n;
+}
+function boolEnv(name, def) {
+  const v = process.env[name];
+  if (v == null || v === '') return def;
+  return v === '1' || v.toLowerCase() === 'true';
+}
+
+const ROOT = path.resolve(__dirname, '..');
+
+const config = Object.freeze({
+  // Identity
+  chain   : 'bsc',
+  chainId : 56,
+
+  // Secrets
+  telegramBotToken      : requireEnv('TELEGRAM_BOT_TOKEN'),
+  bscChatId             : requireEnv('BSC_CHAT_ID'),
+  highConvictionChatId  : requireEnv('HIGH_CONVICTION_CHAT_ID'),
+  alchemyApiKey         : requireEnv('ALCHEMY_API_KEY'),
+  ankrApiKey            : process.env.ANKR_API_KEY || '',
+
+  // Runtime
+  dryRun                : boolEnv('DRY_RUN', false),
+  logLevel              : process.env.LOG_LEVEL || 'info',
+
+  // Thresholds (PDF defaults for BSC)
+  thresholds: Object.freeze({
+    minLiquidityUsd     : floatEnv('BSC_MIN_LIQUIDITY_USD',     10_000),
+    minVolume5mUsd      : floatEnv('BSC_MIN_VOLUME_5M_USD',      1_000),
+    minTxns5m           : intEnv  ('BSC_MIN_TXNS_5M',               15),
+    maxAgeMinutes       : intEnv  ('BSC_MAX_AGE_MINUTES',           30),
+    maxTop10HoldersPct  : floatEnv('BSC_MAX_TOP10_HOLDERS_PCT',     50),
+    maxSellTaxPct       : floatEnv('BSC_MAX_SELL_TAX_PCT',           5),
+    minLpLockedPct      : floatEnv('BSC_MIN_LP_LOCKED_PCT',         80),
+    minDeployerAgeDays  : intEnv  ('BSC_MIN_DEPLOYER_AGE_DAYS',     30),
+  }),
+
+  // Pipeline timing — buffer for DEX Screener indexer after liquidity arrives
+  indexerLagMs          : intEnv('BSC_INDEXER_LAG_MS', 30_000),
+  cooldownHours         : intEnv('BSC_COOLDOWN_HOURS', 24),
+
+  // Liquidity watcher
+  watcher: Object.freeze({
+    watchWindowMs   : intEnv('BSC_WATCH_WINDOW_MS',   5 * 60_000),  // 5 min
+    watchIntervalMs : intEnv('BSC_WATCH_INTERVAL_MS',     30_000),  // 30 s
+    timeoutMs       : intEnv('BSC_WATCH_TIMEOUT_MS',      10_000),  // 10 s per RPC
+  }),
+
+  // High-conviction master feed
+  highConvictionThreshold: intEnv('HIGH_CONVICTION_THRESHOLD', 80),
+
+  // File paths
+  paths: Object.freeze({
+    seenJson  : path.join(ROOT, 'data', 'seen.json'),
+    heartbeat : path.join(ROOT, '.heartbeat'),
+  }),
+
+  // Quote-token allow-list on BSC (lowercased)
+  // WBNB / USDT / BUSD per PDF
+  quoteTokens: Object.freeze({
+    WBNB : '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c',
+    USDT : '0x55d398326f99059ff775485246999027b3197955',
+    BUSD : '0xe9e7cea3dedca5984780bafc599bd69add087d56',
+  }),
+
+  // PancakeSwap factories (lowercased)
+  factories: Object.freeze({
+    pancakeV2 : '0xca143ce32fe78f1f7019d7d551a6402fc5350c73',
+    pancakeV3 : '0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865',
+  }),
+
+  // Scoring tiers — Base used $8k as floor; BSC uses $10k.
+  tiers: Object.freeze({
+    liquidityLadder: [10_000, 25_000, 75_000, 200_000, 750_000],
+    topNHolders    : 10,
+  }),
+});
+
+module.exports = config;

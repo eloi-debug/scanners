@@ -220,8 +220,8 @@ agencyboldsights ALL=(root) NOPASSWD: /bin/systemctl restart base-scanner.servic
 ## Phase status
 
 - [x] **Phase 0** — Scaffolding (`shared/`, `deploy-all.sh`, `monitor.js`, `README.md`).
-- [ ] **Phase 1** — Base scanner.
-- [ ] **Phase 2** — BSC scanner.
+- [x] **Phase 1** — Base scanner.
+- [x] **Phase 2** — BSC scanner.
 - [ ] **Phase 3** — Hyperliquid scanner.
 - [ ] **Phase 4** — TON scanner.
 - [ ] **Phase 5** — Tron scanner.

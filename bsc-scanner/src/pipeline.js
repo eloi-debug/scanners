@@ -1,0 +1,263 @@
+'use strict';
+
+/**
+ * pipeline.js — BSC candidate lifecycle.
+ *
+ * Flow:
+ *   1. Listener emits `pool` → prepareForWatch (quote-token allow-list + dedupe).
+ *   2. LiquidityWatcher polls the pool on-chain; when reserves arrive it emits
+ *      `ready` → onLiquidityReady() schedules _evaluate() after an indexer-lag
+ *      buffer.
+ *   3. _evaluate() pulls DEX Screener + GoPlus in parallel, then deployer,
+ *      runs the threshold gates, scores, builds the unified alert, dispatches.
+ *
+ * PDF threshold map (BSC, chainId 56):
+ *   - age ≤30m
+ *   - liquidity ≥$10k
+ *   - 5m volume ≥$1k, 5m tx ≥15
+ *   - LP-lock 80%+ (sum of GoPlus lp_holders[].percent where is_locked=1
+ *                    plus the burn address)
+ *   - sell_tax ≤5%
+ *   - top10 holders <50%
+ *   - quote token ∈ {WBNB, USDT, BUSD}
+ *   - deployer wallet age ≥30 days
+ *
+ * One pool per evaluation pass. No retries.
+ */
+
+const { createLogger }   = require('../../shared/logger');
+const { calculateScore } = require('../../shared/scoring');
+const { analyzeDeployer } = require('../../shared/deployer');
+const { validateAlert }  = require('../../shared/alertSchema');
+const { enrichPair }     = require('./enricher');
+
+class Pipeline {
+  constructor({ config, storage, dispatch }) {
+    this.config   = config;
+    this.storage  = storage;
+    this.dispatch = dispatch;
+    this.log      = createLogger('pipeline');
+
+    this.quoteTokensLower = Object.values(config.quoteTokens).map((a) => a.toLowerCase());
+  }
+
+  start() { /* watcher-driven; no tick loop */ }
+  stop()  { /* no-op */ }
+
+  // ─── Stage 1: quick filter ────────────────────────────────────────────────
+  prepareForWatch(evt) {
+    const { token0, token1, pool, variant, fee, txHash, blockNumber, detectedAt } = evt;
+
+    const t0 = (token0 || '').toLowerCase();
+    const t1 = (token1 || '').toLowerCase();
+    const p  = (pool   || '').toLowerCase();
+
+    if (!t0 || !t1 || !p) return null;
+
+    const t0IsQuote = this.quoteTokensLower.includes(t0);
+    const t1IsQuote = this.quoteTokensLower.includes(t1);
+    if (!t0IsQuote && !t1IsQuote) {
+      this.log.debug('skip non-quote pair', { variant, pool: p });
+      return null;
+    }
+    if (t0IsQuote && t1IsQuote) {
+      this.log.debug('skip quote/quote pair', { variant, pool: p });
+      return null;
+    }
+
+    const tokenAddress = t0IsQuote ? t1 : t0;
+    const quoteAddress = t0IsQuote ? t0 : t1;
+
+    const seenKey = `${p}:${tokenAddress}`;
+    if (this.storage.hasSeen(seenKey)) {
+      this.log.debug('already seen', { seenKey });
+      return null;
+    }
+    this.storage.markSeen(seenKey);
+
+    const payload = {
+      pool: p,
+      tokenAddress,
+      quoteAddress,
+      variant,
+      fee,
+      txHash,
+      blockNumber,
+      detectedAt,
+      seenKey,
+    };
+    this.log.info('watching for liquidity', {
+      variant, pool: p, tokenAddress, quoteAddress,
+    });
+    return payload;
+  }
+
+  // ─── Stage 2: liquidity confirmed → schedule evaluation ──────────────────
+  async onLiquidityReady(payload) {
+    const indexerLagMs = this.config.indexerLagMs || 30_000;
+    setTimeout(async () => {
+      try {
+        await this._evaluate(payload);
+      } catch (err) {
+        this.log.error('evaluation failed', {
+          pool: payload.pool, tokenAddress: payload.tokenAddress, error: err.message,
+        });
+      }
+    }, indexerLagMs).unref();
+  }
+
+  // ─── Stage 3: full evaluation ─────────────────────────────────────────────
+  async _evaluate(payload) {
+    const { pool, tokenAddress, variant } = payload;
+    const t = this.config.thresholds;
+
+    // 1. Enrich (DEX Screener + GoPlus, in parallel)
+    const enr = await enrichPair({
+      pairAddress  : pool,
+      tokenAddress,
+      chainId      : this.config.chainId,
+      topN         : t.maxTop10HoldersPct ? 10 : 10,
+    });
+
+    if (!enr.ok) {
+      this.log.info('reject: enrichment miss', { pool, reason: enr.reason });
+      return;
+    }
+
+    // 2. Hard gates — order from cheapest to most expensive.
+    if (enr.ageMinutes !== null && enr.ageMinutes > t.maxAgeMinutes) {
+      this.log.info('reject: age too old', { pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes });
+      return;
+    }
+    if (!(enr.liquidityUsd >= t.minLiquidityUsd)) {
+      this.log.info('reject: liq below floor', { pool, symbol: enr.symbol, liquidityUsd: enr.liquidityUsd });
+      return;
+    }
+    if (!(enr.volume5mUsd >= t.minVolume5mUsd)) {
+      this.log.info('reject: vol below floor', { pool, symbol: enr.symbol, volume5mUsd: enr.volume5mUsd });
+      return;
+    }
+    if (!(enr.txns5m >= t.minTxns5m)) {
+      this.log.info('reject: txns below floor', { pool, symbol: enr.symbol, txns5m: enr.txns5m });
+      return;
+    }
+
+    // 3. GoPlus security gates
+    const sec = enr.security || {};
+    const flags = [];
+    if (sec.error) {
+      // No GoPlus data — we cannot validate honeypot/tax/lock. Reject for safety.
+      this.log.info('reject: goplus unavailable', { tokenAddress, symbol: enr.symbol, error: sec.error });
+      return;
+    }
+    if (sec.isHoneypot === true) {
+      this.log.info('reject: honeypot', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+    // sec.sellTax is a fraction (0.05 = 5%). Threshold is in pct.
+    const sellTaxPct = sec.sellTax != null ? sec.sellTax * 100 : null;
+    const buyTaxPct  = sec.buyTax  != null ? sec.buyTax  * 100 : null;
+    if (sellTaxPct !== null && sellTaxPct > t.maxSellTaxPct) {
+      this.log.info('reject: sell tax too high', {
+        tokenAddress, symbol: enr.symbol, sellTaxPct: sellTaxPct.toFixed(2), floor: t.maxSellTaxPct,
+      });
+      return;
+    }
+    if (sec.lpLockedPct === null) {
+      this.log.info('reject: no LP holder data', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+    if (sec.lpLockedPct < t.minLpLockedPct) {
+      this.log.info('reject: LP lock too low', {
+        tokenAddress, symbol: enr.symbol,
+        lpLockedPct: sec.lpLockedPct.toFixed(2), floor: t.minLpLockedPct,
+      });
+      return;
+    }
+    if (sec.topNHoldersPct === null) {
+      this.log.info('reject: no holder data', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+    if (sec.topNHoldersPct > t.maxTop10HoldersPct) {
+      this.log.info('reject: top10 concentration too high', {
+        tokenAddress, symbol: enr.symbol,
+        topNHoldersPct: sec.topNHoldersPct.toFixed(2), floor: t.maxTop10HoldersPct,
+      });
+      return;
+    }
+
+    if (buyTaxPct  !== null && buyTaxPct  > t.maxSellTaxPct) flags.push(`buy tax ${buyTaxPct.toFixed(1)}%`);
+    if (sec.isMintable === true)                              flags.push('mintable');
+
+    // 4. Deployer analysis (expensive — last gate)
+    const deployer = await analyzeDeployer(this.config.chainId, tokenAddress);
+    if (deployer.ageDays !== null && deployer.ageDays < t.minDeployerAgeDays) {
+      this.log.info('reject: deployer too young', {
+        tokenAddress, symbol: enr.symbol, ageDays: deployer.ageDays, floor: t.minDeployerAgeDays,
+      });
+      return;
+    }
+    if (deployer.hasRugHistory) {
+      this.log.info('reject: deployer rug history', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+
+    // 5. Score
+    const scoring = calculateScore({
+      liquidityUsd: enr.liquidityUsd,
+      volume5mUsd : enr.volume5mUsd,
+      deployer,
+      holders     : {
+        count     : null,                        // GoPlus doesn't expose total count cheaply
+        topNShare : sec.topNHoldersPct != null ? sec.topNHoldersPct / 100 : null,
+      },
+      tiers       : this.config.tiers,
+    });
+
+    // 6. Build alert
+    const alert = {
+      chain        : 'bsc',
+      tokenAddress,
+      pairAddress  : pool,
+      symbol       : enr.symbol || tokenAddress.slice(0, 8),
+      name         : enr.name   || enr.symbol || 'Unknown',
+      ageMinutes   : Number.isFinite(enr.ageMinutes) ? enr.ageMinutes : 0,
+      liquidityUsd : enr.liquidityUsd,
+      volume5mUsd  : enr.volume5mUsd,
+      txns5m       : Math.trunc(enr.txns5m),
+      holderCount  : null,
+      riskScore    : scoring.riskScore,
+      subScores    : scoring.subScores,
+      reasons      : scoring.reasons,
+      flags        : [variant, ...flags],
+      links        : {
+        dexscreener: enr.links.dexscreener,
+        explorer   : enr.links.explorer || `https://bscscan.com/token/${tokenAddress}`,
+        chart      : enr.links.chart    || enr.links.dexscreener,
+      },
+      detectedAt   : new Date().toISOString(),
+    };
+
+    const { valid, errors } = validateAlert(alert);
+    if (!valid) {
+      this.log.error('alert failed schema validation', { errors, pool, tokenAddress });
+      return;
+    }
+
+    this.log.info('PASS → dispatching alert', {
+      symbol       : alert.symbol,
+      riskScore    : alert.riskScore,
+      liquidityUsd : alert.liquidityUsd,
+      volume5mUsd  : alert.volume5mUsd,
+      txns5m       : alert.txns5m,
+      ageMinutes   : alert.ageMinutes,
+      sellTaxPct   : sellTaxPct?.toFixed(2),
+      lpLockedPct  : sec.lpLockedPct?.toFixed(2),
+      top10Pct     : sec.topNHoldersPct?.toFixed(2),
+      pool,
+    });
+    await this.dispatch(alert);
+  }
+}
+
+module.exports = { Pipeline };
