@@ -111,13 +111,31 @@ class Pipeline {
     const { pool, tokenAddress, variant } = payload;
     const t = this.config.thresholds;
 
-    // 1. Enrich (DEX Screener + GoPlus, in parallel)
-    const enr = await enrichPair({
+    // 1. Enrich (DEX Screener + GoPlus, in parallel).
+    //    If first attempt misses, retry once after BSC_ENRICH_RETRY_MS.
+    //    Rationale: BSC PCS launches often appear on DEX Screener 60-120s
+    //    after liquidity is added, which is longer than our indexer-lag
+    //    buffer can comfortably wait without delaying alerts.
+    let enr = await enrichPair({
       pairAddress  : pool,
       tokenAddress,
       chainId      : this.config.chainId,
-      topN         : t.maxTop10HoldersPct ? 10 : 10,
+      topN         : 10,
     });
+
+    if (!enr.ok) {
+      const retryMs = this.config.enrichRetryMs || 0;
+      if (retryMs > 0) {
+        this.log.info('enrich miss — retrying', { pool, reason: enr.reason, retryMs });
+        await new Promise((r) => setTimeout(r, retryMs));
+        enr = await enrichPair({
+          pairAddress  : pool,
+          tokenAddress,
+          chainId      : this.config.chainId,
+          topN         : 10,
+        });
+      }
+    }
 
     if (!enr.ok) {
       this.log.info('reject: enrichment miss', { pool, reason: enr.reason });

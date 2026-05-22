@@ -63,7 +63,7 @@ const config = Object.freeze({
 
   // Thresholds (PDF defaults for BSC)
   thresholds: Object.freeze({
-    minLiquidityUsd     : floatEnv('BSC_MIN_LIQUIDITY_USD',     10_000),
+    minLiquidityUsd     : floatEnv('BSC_MIN_LIQUIDITY_USD',      5_000),
     minVolume5mUsd      : floatEnv('BSC_MIN_VOLUME_5M_USD',      1_000),
     minTxns5m           : intEnv  ('BSC_MIN_TXNS_5M',               15),
     maxAgeMinutes       : intEnv  ('BSC_MAX_AGE_MINUTES',           30),
@@ -73,8 +73,12 @@ const config = Object.freeze({
     minDeployerAgeDays  : intEnv  ('BSC_MIN_DEPLOYER_AGE_DAYS',     30),
   }),
 
-  // Pipeline timing — buffer for DEX Screener indexer after liquidity arrives
-  indexerLagMs          : intEnv('BSC_INDEXER_LAG_MS', 30_000),
+  // Pipeline timing — buffer for DEX Screener indexer after liquidity arrives.
+  // BSC funnel diagnosis (2026-05-21, 12h sample, 421 funded pools): 82% of
+  // funded pools were not indexed by DEX Screener within 30s. Bumped to 90s.
+  indexerLagMs          : intEnv('BSC_INDEXER_LAG_MS', 90_000),
+  // If first enrichment still misses, retry once after this delay.
+  enrichRetryMs         : intEnv('BSC_ENRICH_RETRY_MS', 60_000),
   cooldownHours         : intEnv('BSC_COOLDOWN_HOURS', 24),
 
   // Liquidity watcher
