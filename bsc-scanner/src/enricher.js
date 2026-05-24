@@ -131,11 +131,17 @@ function computeTopNHoldersPct(raw, pairAddress, n) {
  * @param {string} opts.tokenAddress  - the non-quote (base) token
  * @param {number} opts.chainId       - 56
  * @param {number} opts.topN          - top-N holders to aggregate (default 10)
+ * @param {number} opts.lpRetryDelayMs - if >0 and GoPlus indexed the token but
+ *                                       lp_holders is missing, wait this many
+ *                                       ms and refetch GoPlus once. Pass 0 to
+ *                                       disable. Default 0.
  * @returns {Promise<object>}
  */
-async function enrichPair({ pairAddress, tokenAddress, chainId = 56, topN = 10 }) {
+async function enrichPair({
+  pairAddress, tokenAddress, chainId = 56, topN = 10, lpRetryDelayMs = 0,
+}) {
   // Run DEX Screener + GoPlus in parallel — they're independent.
-  const [dex, goPlusRes] = await Promise.all([
+  const [dex, goPlusFirst] = await Promise.all([
     fetchDexScreenerPair(pairAddress),
     goplus.checkToken(chainId, tokenAddress).catch((e) => ({ error: true, reason: e.message })),
   ]);
@@ -145,7 +151,33 @@ async function enrichPair({ pairAddress, tokenAddress, chainId = 56, topN = 10 }
     return { ok: false, reason: dex.error, pairAddress, tokenAddress };
   }
 
-  const goplusOk = !goPlusRes.error;
+  let goPlusRes = goPlusFirst;
+  let goplusOk  = !goPlusRes.error;
+
+  // LP-holders backfill retry: if GoPlus indexed the token (no error) but
+  // its lp_holders[] is missing/empty (common in the first 30-90s after a
+  // launch on BSC), wait and refetch once before computing the LP gate.
+  if (
+    goplusOk
+    && lpRetryDelayMs > 0
+    && (!goPlusRes.raw || !Array.isArray(goPlusRes.raw.lp_holders) || goPlusRes.raw.lp_holders.length === 0)
+  ) {
+    log.info('goplus lp_holders missing — backfill retry', { tokenAddress, lpRetryDelayMs });
+    await new Promise((r) => setTimeout(r, lpRetryDelayMs));
+    try {
+      const second = await goplus.checkToken(chainId, tokenAddress);
+      // Keep the second result only if it actually has lp_holders now.
+      if (!second.error
+          && second.raw
+          && Array.isArray(second.raw.lp_holders)
+          && second.raw.lp_holders.length > 0) {
+        goPlusRes = second;
+      }
+    } catch (e) {
+      log.debug('goplus lp_holders retry threw', { tokenAddress, error: e.message });
+    }
+  }
+
   if (!goplusOk) {
     log.warn('goplus miss', { tokenAddress, reason: goPlusRes.reason });
   }

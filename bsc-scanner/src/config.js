@@ -63,7 +63,7 @@ const config = Object.freeze({
 
   // Thresholds (PDF defaults for BSC)
   thresholds: Object.freeze({
-    minLiquidityUsd     : floatEnv('BSC_MIN_LIQUIDITY_USD',      5_000),
+    minLiquidityUsd     : floatEnv('BSC_MIN_LIQUIDITY_USD',      3_000),
     minVolume5mUsd      : floatEnv('BSC_MIN_VOLUME_5M_USD',      1_000),
     minTxns5m           : intEnv  ('BSC_MIN_TXNS_5M',               15),
     maxAgeMinutes       : intEnv  ('BSC_MAX_AGE_MINUTES',           30),
@@ -79,6 +79,9 @@ const config = Object.freeze({
   indexerLagMs          : intEnv('BSC_INDEXER_LAG_MS', 90_000),
   // If first enrichment still misses, retry once after this delay.
   enrichRetryMs         : intEnv('BSC_ENRICH_RETRY_MS', 60_000),
+  // If GoPlus indexed the token but lp_holders[] is missing, refetch once
+  // after this delay so we can still apply the LP-lock gate.
+  goplusLpRetryMs       : intEnv('BSC_GOPLUS_LP_RETRY_MS', 60_000),
   cooldownHours         : intEnv('BSC_COOLDOWN_HOURS', 24),
 
   // Liquidity watcher

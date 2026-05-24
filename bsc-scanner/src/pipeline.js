@@ -116,24 +116,21 @@ class Pipeline {
     //    Rationale: BSC PCS launches often appear on DEX Screener 60-120s
     //    after liquidity is added, which is longer than our indexer-lag
     //    buffer can comfortably wait without delaying alerts.
-    let enr = await enrichPair({
-      pairAddress  : pool,
+    const enrichOpts = {
+      pairAddress    : pool,
       tokenAddress,
-      chainId      : this.config.chainId,
-      topN         : 10,
-    });
+      chainId        : this.config.chainId,
+      topN           : 10,
+      lpRetryDelayMs : this.config.goplusLpRetryMs || 0,
+    };
+    let enr = await enrichPair(enrichOpts);
 
     if (!enr.ok) {
       const retryMs = this.config.enrichRetryMs || 0;
       if (retryMs > 0) {
         this.log.info('enrich miss — retrying', { pool, reason: enr.reason, retryMs });
         await new Promise((r) => setTimeout(r, retryMs));
-        enr = await enrichPair({
-          pairAddress  : pool,
-          tokenAddress,
-          chainId      : this.config.chainId,
-          topN         : 10,
-        });
+        enr = await enrichPair(enrichOpts);
       }
     }
 
