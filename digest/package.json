@@ -1,0 +1,18 @@
+{
+  "name": "scanner-digest",
+  "version": "0.1.0",
+  "description": "Records every scanner alert, snapshots prices, and posts daily/weekly/monthly digests to Telegram.",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "digest:daily": "node src/run.js daily",
+    "digest:weekly": "node src/run.js weekly",
+    "digest:monthly": "node src/run.js monthly",
+    "tracker:once": "node src/run.js tracker"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.3.0",
+    "dotenv": "^16.4.5"
+  }
+}
