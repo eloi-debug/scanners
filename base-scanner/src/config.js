@@ -81,6 +81,14 @@ const config = Object.freeze({
   }),
 
   // Pipeline timing
+  // Buffer between liquidity-detection and enrichment. DEX Screener lags
+  // on-chain by 30-120s; we wait this long before the first enrichment call.
+  // Was hardcoded to 30_000 in pipeline.js, now configurable.
+  indexerLagMs          : intEnv('BASE_INDEXER_LAG_MS', 90_000),
+  // If first enrichment misses, retry once after this delay. Matches the BSC
+  // pattern that recovered ~33% of 'enrichment miss' rejections.
+  enrichRetryMs         : intEnv('BASE_ENRICH_RETRY_MS', 60_000),
+  // Legacy alias — some older code paths may still reference this.
   evaluationDelayMs     : intEnv('BASE_EVALUATION_DELAY_MS', 90_000),
   cooldownHours         : intEnv('BASE_COOLDOWN_HOURS', 24),
 

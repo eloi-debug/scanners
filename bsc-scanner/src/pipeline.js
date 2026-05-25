@@ -178,22 +178,33 @@ class Pipeline {
       });
       return;
     }
+    // LP-lock gate: if GoPlus didn't return lp_holders[] (even after retry),
+    // treat it as a soft warning rather than a hard reject — GoPlus coverage
+    // of brand-new BSC pools is sparse and we don't want to silently drop
+    // every fresh launch. The flag will appear in the alert so you can
+    // manually verify lock status on Bscscan / PinkLock.
     if (sec.lpLockedPct === null) {
-      this.log.info('reject: no LP holder data', { tokenAddress, symbol: enr.symbol });
-      return;
-    }
-    if (sec.lpLockedPct < t.minLpLockedPct) {
+      this.log.info('warn: no LP holder data — continuing with flag', {
+        tokenAddress, symbol: enr.symbol,
+      });
+      flags.push('lp-unknown');
+    } else if (sec.lpLockedPct < t.minLpLockedPct) {
       this.log.info('reject: LP lock too low', {
         tokenAddress, symbol: enr.symbol,
         lpLockedPct: sec.lpLockedPct.toFixed(2), floor: t.minLpLockedPct,
       });
       return;
+    } else if (sec.lpLockedPct < 80) {
+      // Real lock data but below the original PDF floor — warn.
+      flags.push(`lp-locked ${sec.lpLockedPct.toFixed(0)}%`);
     }
+    // Same treatment for top-N holders.
     if (sec.topNHoldersPct === null) {
-      this.log.info('reject: no holder data', { tokenAddress, symbol: enr.symbol });
-      return;
-    }
-    if (sec.topNHoldersPct > t.maxTop10HoldersPct) {
+      this.log.info('warn: no holder data — continuing with flag', {
+        tokenAddress, symbol: enr.symbol,
+      });
+      flags.push('holders-unknown');
+    } else if (sec.topNHoldersPct > t.maxTop10HoldersPct) {
       this.log.info('reject: top10 concentration too high', {
         tokenAddress, symbol: enr.symbol,
         topNHoldersPct: sec.topNHoldersPct.toFixed(2), floor: t.maxTop10HoldersPct,

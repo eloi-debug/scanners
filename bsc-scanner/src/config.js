@@ -69,7 +69,7 @@ const config = Object.freeze({
     maxAgeMinutes       : intEnv  ('BSC_MAX_AGE_MINUTES',           30),
     maxTop10HoldersPct  : floatEnv('BSC_MAX_TOP10_HOLDERS_PCT',     50),
     maxSellTaxPct       : floatEnv('BSC_MAX_SELL_TAX_PCT',           5),
-    minLpLockedPct      : floatEnv('BSC_MIN_LP_LOCKED_PCT',         80),
+    minLpLockedPct      : floatEnv('BSC_MIN_LP_LOCKED_PCT',         30),
     minDeployerAgeDays  : intEnv  ('BSC_MIN_DEPLOYER_AGE_DAYS',     30),
   }),
 

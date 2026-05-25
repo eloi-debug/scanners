@@ -106,8 +106,9 @@ class Pipeline {
    * liquidity. Wait briefly for DEX Screener to index, then evaluate.
    */
   async onLiquidityReady(payload) {
-    // DEX Screener typically lags on-chain by 30-90s. Give it a short buffer.
-    const indexerLagMs = 30_000;
+    // DEX Screener typically lags on-chain by 30-120s. Wait the configured
+    // buffer before the first enrichment call.
+    const indexerLagMs = this.config.indexerLagMs || 30_000;
     setTimeout(async () => {
       try {
         await this._evaluate(payload);
@@ -124,11 +125,21 @@ class Pipeline {
     const { pool, tokenAddress, quoteAddress, variant } = payload;
     const t = this.config.thresholds;
 
-    const enr = await enrichPair({
+    const enrichOpts = {
       pairAddress  : pool,
       tokenAddress,
       alchemyApiKey: this.config.alchemyApiKey,
-    });
+    };
+    let enr = await enrichPair(enrichOpts);
+
+    if (!enr.ok) {
+      const retryMs = this.config.enrichRetryMs || 0;
+      if (retryMs > 0) {
+        this.log.info('enrich miss — retrying', { pool, reason: enr.reason, retryMs });
+        await new Promise((r) => setTimeout(r, retryMs));
+        enr = await enrichPair(enrichOpts);
+      }
+    }
 
     if (!enr.ok) {
       this.log.info('reject: enrichment miss', { pool, reason: enr.reason });
