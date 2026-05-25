@@ -25,6 +25,7 @@ const { Pipeline }          = require('./pipeline');
 const { createDispatcher } = require('../../shared/highConviction');
 const { sendText }    = require('../../shared/telegram');
 const { createLogger } = require('../../shared/logger');
+const { recordAlert } = require('../../digest/src/recorder');
 
 const log = createLogger('base-scanner');
 
@@ -50,13 +51,19 @@ async function main() {
   heartbeat = new Heartbeat({ filePath: config.paths.heartbeat, chain: config.chain });
   heartbeat.start();
 
-  // 3. Dispatcher (telegram)
-  const dispatcher = createDispatcher({
+  // 3. Dispatcher (telegram) — wrapped so the digest recorder logs every
+  // alert. recordAlert() is sync and never throws, so it cannot break the
+  // alert pipeline.
+  const rawDispatcher = createDispatcher({
     chainChatId  : config.baseChatId,
     masterChatId : config.highConvictionChatId,
     threshold    : config.highConvictionThreshold,
     botToken     : config.telegramBotToken,
   });
+  const dispatcher = async (alert) => {
+    recordAlert(alert);
+    return rawDispatcher(alert);
+  };
 
   // 4. Pipeline
   pipeline = new Pipeline({

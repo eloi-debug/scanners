@@ -1,0 +1,25 @@
+[Unit]
+Description=Scanner digest daemon (records alerts, snapshots prices, posts daily/weekly/monthly Telegram digests)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agencyboldsights
+WorkingDirectory=/home/agencyboldsights/scanners/digest
+EnvironmentFile=/home/agencyboldsights/scanners/digest/.env
+ExecStart=/usr/bin/node src/index.js
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+# Hardening (mild — DB file + outbound network only)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/agencyboldsights/scanners/digest/data
+
+[Install]
+WantedBy=multi-user.target
