@@ -125,13 +125,17 @@ class Pipeline {
     };
     let enr = await enrichPair(enrichOpts);
 
-    if (!enr.ok) {
-      const retryMs = this.config.enrichRetryMs || 0;
-      if (retryMs > 0) {
-        this.log.info('enrich miss — retrying', { pool, reason: enr.reason, retryMs });
-        await new Promise((r) => setTimeout(r, retryMs));
-        enr = await enrichPair(enrichOpts);
-      }
+    // Retry loop. DexScreener can take >60s to index a brand-new PancakeSwap
+    // pool. Loop up to `enrichRetryAttempts` times with `enrichRetryMs`
+    // between attempts.
+    const retryMs       = this.config.enrichRetryMs       || 0;
+    const retryAttempts = this.config.enrichRetryAttempts || 0;
+    for (let attempt = 1; !enr.ok && retryMs > 0 && attempt <= retryAttempts; attempt++) {
+      this.log.info('enrich miss — retrying', {
+        pool, reason: enr.reason, retryMs, attempt, maxAttempts: retryAttempts,
+      });
+      await new Promise((r) => setTimeout(r, retryMs));
+      enr = await enrichPair(enrichOpts);
     }
 
     if (!enr.ok) {

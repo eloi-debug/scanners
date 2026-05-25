@@ -77,7 +77,7 @@ const config = Object.freeze({
     minTxns5m           : intEnv('BASE_MIN_TXNS_5M', 12),
     maxAgeMinutes       : intEnv('BASE_MAX_AGE_MINUTES', 20),
     maxTop5HoldersPct   : floatEnv('BASE_MAX_TOP5_HOLDERS_PCT', 40),
-    minDeployerAgeDays  : intEnv('BASE_MIN_DEPLOYER_AGE_DAYS', 14),
+    minDeployerAgeDays  : intEnv('BASE_MIN_DEPLOYER_AGE_DAYS', 3),
   }),
 
   // Pipeline timing
@@ -85,9 +85,13 @@ const config = Object.freeze({
   // on-chain by 30-120s; we wait this long before the first enrichment call.
   // Was hardcoded to 30_000 in pipeline.js, now configurable.
   indexerLagMs          : intEnv('BASE_INDEXER_LAG_MS', 90_000),
-  // If first enrichment misses, retry once after this delay. Matches the BSC
-  // pattern that recovered ~33% of 'enrichment miss' rejections.
-  enrichRetryMs         : intEnv('BASE_ENRICH_RETRY_MS', 60_000),
+  // If first enrichment misses, retry up to enrichRetryAttempts times with
+  // this delay between attempts. DexScreener indexing of brand-new Base
+  // pools is sparse — first sample (8h, 209 enrich-miss rejects) showed 60s
+  // is too short to catch index lag. Bumped to 120s + 2 retries (total 3
+  // enrichment calls: initial @ indexerLagMs, +120s, +240s).
+  enrichRetryMs         : intEnv('BASE_ENRICH_RETRY_MS', 120_000),
+  enrichRetryAttempts   : intEnv('BASE_ENRICH_RETRY_ATTEMPTS', 2),
   // Legacy alias — some older code paths may still reference this.
   evaluationDelayMs     : intEnv('BASE_EVALUATION_DELAY_MS', 90_000),
   cooldownHours         : intEnv('BASE_COOLDOWN_HOURS', 24),

@@ -70,15 +70,18 @@ const config = Object.freeze({
     maxTop10HoldersPct  : floatEnv('BSC_MAX_TOP10_HOLDERS_PCT',     50),
     maxSellTaxPct       : floatEnv('BSC_MAX_SELL_TAX_PCT',           5),
     minLpLockedPct      : floatEnv('BSC_MIN_LP_LOCKED_PCT',         30),
-    minDeployerAgeDays  : intEnv  ('BSC_MIN_DEPLOYER_AGE_DAYS',     30),
+    minDeployerAgeDays  : intEnv  ('BSC_MIN_DEPLOYER_AGE_DAYS',      3),
   }),
 
   // Pipeline timing — buffer for DEX Screener indexer after liquidity arrives.
   // BSC funnel diagnosis (2026-05-21, 12h sample, 421 funded pools): 82% of
   // funded pools were not indexed by DEX Screener within 30s. Bumped to 90s.
   indexerLagMs          : intEnv('BSC_INDEXER_LAG_MS', 90_000),
-  // If first enrichment still misses, retry once after this delay.
-  enrichRetryMs         : intEnv('BSC_ENRICH_RETRY_MS', 60_000),
+  // If first enrichment still misses, retry up to enrichRetryAttempts times
+  // with this delay between attempts. PancakeSwap floods DexScreener with
+  // many new pools per minute; some take >60s to be indexed.
+  enrichRetryMs         : intEnv('BSC_ENRICH_RETRY_MS', 120_000),
+  enrichRetryAttempts   : intEnv('BSC_ENRICH_RETRY_ATTEMPTS', 2),
   // If GoPlus indexed the token but lp_holders[] is missing, refetch once
   // after this delay so we can still apply the LP-lock gate.
   goplusLpRetryMs       : intEnv('BSC_GOPLUS_LP_RETRY_MS', 60_000),
