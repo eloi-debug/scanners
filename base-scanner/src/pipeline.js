@@ -1,56 +1,57 @@
 'use strict';
 
 /**
- * pipeline.js — orchestrates the candidate lifecycle.
+ * pipeline.js — Base candidate lifecycle.
  *
  * Flow:
- *   1. Listener emits `pool` → quickFilter (quote token allow-list, dedupe).
- *   2. If accepted, store as "pending" with full payload.
- *   3. After `evaluationDelayMs` (default 90s) the tick loop pulls it back,
- *      enriches via DEX Screener + Alchemy, runs GoPlus, runs deployer,
- *      scores, builds the unified alert, validates, dispatches.
+ *   1. Listener emits `pool` → prepareForWatch (quote-token allow-list + dedupe).
+ *   2. LiquidityWatcher polls the pool on-chain; when reserves arrive it emits
+ *      `ready` → onLiquidityReady() schedules _evaluate() after an indexer-lag
+ *      buffer.
+ *   3. _evaluate() pulls on-chain enrichment (PriceOracle + onchainEnricher),
+ *      runs GoPlus + deployer analysis, scores, builds the unified alert,
+ *      dispatches.
  *
- * One pool per evaluation pass. We deliberately do not retry — a pool that
- * does not meet thresholds at the 90s mark almost never recovers in a window
- * that would still pass the `ageMinutes ≤ 20` rule, and re-evaluation noise
- * is the #1 cause of duplicate-alert spam in this kind of system.
+ * Why on-chain enrichment (rev 2026-05-27)
+ * ────────────────────────────────────────
+ * DEX Screener's coverage of brand-new Base pools is sparse — 43h of live
+ * traffic showed every Base pool dying at "enrichment miss" even after 5.5
+ * minutes of retries. The on-chain enricher reads liquidity, age, symbol/name
+ * directly from the pool + token contract, and samples Swap events from the
+ * most recent ~10 blocks for a best-effort recent-activity signal. (Full
+ * 5-minute volume requires per-pool WebSocket subscriptions and will be
+ * added in a follow-up.) Until then, the pipeline tolerates `null`
+ * volume5mUsd / txns5m and flags them with `vol-unknown` / `tx-unknown`.
+ *
+ * All RPC calls go through `shared/rpc.js::alchemyRpc()` so the per-chain
+ * CU governor (480 CU/s per chain) applies uniformly across the listener,
+ * watcher, enricher, and deployer modules.
  */
 
-const { createLogger } = require('../../shared/logger');
-const { calculateScore } = require('../../shared/scoring');
+const { createLogger }    = require('../../shared/logger');
+const { calculateScore }  = require('../../shared/scoring');
 const { checkToken: goPlusCheck } = require('../../shared/goplus');
 const { analyzeDeployer } = require('../../shared/deployer');
-const { validateAlert } = require('../../shared/alertSchema');
-const { enrichPair } = require('./enricher');
+const { validateAlert }   = require('../../shared/alertSchema');
+const { enrichOnchain }   = require('./onchainEnricher');
 
 class Pipeline {
-  constructor({ config, storage, dispatch }) {
-    this.config   = config;
-    this.storage  = storage;
-    this.dispatch = dispatch; // async (alert) → void
-    this.log      = createLogger('pipeline');
-    this.tickTimer = null;
-    this.tickInFlight = false;
+  constructor({ config, storage, dispatch, oracle, alchemyUrl }) {
+    this.config     = config;
+    this.storage    = storage;
+    this.dispatch   = dispatch;
+    this.oracle     = oracle;
+    this.alchemyUrl = alchemyUrl;
+    this.log        = createLogger('pipeline');
 
     // Pre-compute quote-token allow-list (lowercased)
     this.quoteTokensLower = Object.values(config.quoteTokens).map((a) => a.toLowerCase());
   }
 
-  start() {
-    // No tick loop needed — evaluations are now scheduled directly by the
-    // liquidity watcher's `ready` event. Kept for API symmetry.
-  }
-
-  stop() {
-    if (this.tickTimer) clearInterval(this.tickTimer);
-  }
+  start() { /* watcher-driven; no tick loop */ }
+  stop()  { /* no-op */ }
 
   // ─── Stage 1: quick filter (synchronous) ─────────────────────────────────
-  /**
-   * Called by the listener for each new pool event.
-   * Decides if the pool is worth handing to the liquidity watcher.
-   * Returns the prepared payload for the watcher (or null to drop).
-   */
   prepareForWatch(evt) {
     const { token0, token1, pool, variant, stable, fee, txHash, blockNumber, detectedAt } = evt;
 
@@ -58,19 +59,17 @@ class Pipeline {
     const t1 = (token1 || '').toLowerCase();
     const p  = (pool   || '').toLowerCase();
 
-    if (!t0 || !t1 || !p) return;
+    if (!t0 || !t1 || !p) return null;
 
-    // Quote token must be WETH or USDC.
     const t0IsQuote = this.quoteTokensLower.includes(t0);
     const t1IsQuote = this.quoteTokensLower.includes(t1);
     if (!t0IsQuote && !t1IsQuote) {
       this.log.debug('skip non-quote pair', { variant, pool: p });
-      return;
+      return null;
     }
-    // Reject quote/quote pairs (e.g. WETH/USDC) — not memecoin candidates.
     if (t0IsQuote && t1IsQuote) {
       this.log.debug('skip quote/quote pair', { variant, pool: p });
-      return;
+      return null;
     }
 
     const tokenAddress = t0IsQuote ? t1 : t0;
@@ -83,10 +82,15 @@ class Pipeline {
     }
     this.storage.markSeen(seenKey);
 
+    // NOTE: we now propagate token0/token1 through the watcher payload so
+    // the on-chain enricher can identify the new-token side without an
+    // extra RPC. PoolCreated already gives us the ordering.
     const payload = {
-      pool: p,
+      pool         : p,
       tokenAddress,
       quoteAddress,
+      token0       : t0,
+      token1       : t1,
       variant,
       stable,
       fee,
@@ -103,11 +107,14 @@ class Pipeline {
 
   /**
    * Called by the liquidity watcher once a pool has confirmed on-chain
-   * liquidity. Wait briefly for DEX Screener to index, then evaluate.
+   * liquidity. Wait briefly to let any first-block swaps settle, then evaluate.
    */
   async onLiquidityReady(payload) {
-    // DEX Screener typically lags on-chain by 30-120s. Wait the configured
-    // buffer before the first enrichment call.
+    // For on-chain enrichment we don't need to wait for DEX Screener to
+    // index — we read straight from the chain. A short wait still helps
+    // because it lets the initial-swap block confirm, which is required
+    // for the Swap-event sample to be non-empty. Use a shorter delay than
+    // the old DexScreener flow (which needed 90s).
     const indexerLagMs = this.config.indexerLagMs || 30_000;
     setTimeout(async () => {
       try {
@@ -120,21 +127,28 @@ class Pipeline {
     }, indexerLagMs).unref();
   }
 
-  // ─── Stage 2: full evaluation (called by watcher → onLiquidityReady) ────
+  // ─── Stage 2: full evaluation ──────────────────────────────────────────
   async _evaluate(payload) {
-    const { pool, tokenAddress, quoteAddress, variant } = payload;
+    const { pool, tokenAddress, variant, token0, token1, blockNumber } = payload;
     const t = this.config.thresholds;
 
     const enrichOpts = {
-      pairAddress  : pool,
+      chain        : 'base',
+      url          : this.alchemyUrl,
+      oracle       : this.oracle,
+      pool,
       tokenAddress,
-      alchemyApiKey: this.config.alchemyApiKey,
+      token0,
+      token1,
+      variant,
+      blockNumber,
     };
-    let enr = await enrichPair(enrichOpts);
 
-    // Retry loop. DexScreener indexing on Base lags real time; one quick
-    // retry rarely catches it. Loop up to `enrichRetryAttempts` times with
-    // `enrichRetryMs` between attempts.
+    let enr = await enrichOnchain(enrichOpts);
+
+    // Retry loop. Brand-new pool symbol() / name() can revert in the first
+    // few blocks if the proxy isn't fully initialised yet. Loop up to
+    // `enrichRetryAttempts` times with `enrichRetryMs` between attempts.
     const retryMs       = this.config.enrichRetryMs       || 0;
     const retryAttempts = this.config.enrichRetryAttempts || 0;
     for (let attempt = 1; !enr.ok && retryMs > 0 && attempt <= retryAttempts; attempt++) {
@@ -142,7 +156,7 @@ class Pipeline {
         pool, reason: enr.reason, retryMs, attempt, maxAttempts: retryAttempts,
       });
       await new Promise((r) => setTimeout(r, retryMs));
-      enr = await enrichPair(enrichOpts);
+      enr = await enrichOnchain(enrichOpts);
     }
 
     if (!enr.ok) {
@@ -150,33 +164,49 @@ class Pipeline {
       return;
     }
 
-    // Hard threshold gates — bail early if any fail.
+    const flags = [];
+
+    // ─── Hard threshold gates ────────────────────────────────────────────
     if (enr.ageMinutes !== null && enr.ageMinutes > t.maxAgeMinutes) {
-      this.log.debug('age too old', { pool, ageMinutes: enr.ageMinutes });
+      this.log.info('reject: age too old', { pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes });
       return;
     }
     if (!(enr.liquidityUsd >= t.minLiquidityUsd)) {
-      this.log.debug('liq below floor', { pool, liquidityUsd: enr.liquidityUsd });
-      return;
-    }
-    if (!(enr.volume5mUsd >= t.minVolume5mUsd)) {
-      this.log.debug('vol below floor', { pool, volume5mUsd: enr.volume5mUsd });
-      return;
-    }
-    if (!(enr.txns5m >= t.minTxns5m)) {
-      this.log.debug('txns below floor', { pool, txns5m: enr.txns5m });
-      return;
-    }
-    if (enr.holders.topNShare !== null && enr.holders.topNShare * 100 > t.maxTop5HoldersPct) {
-      this.log.debug('top5 concentration too high', {
-        pool, topNSharePct: (enr.holders.topNShare * 100).toFixed(1),
-      });
+      this.log.info('reject: liq below floor', { pool, symbol: enr.symbol, liquidityUsd: enr.liquidityUsd });
       return;
     }
 
-    // GoPlus security check
+    // volume5mUsd and txns5m may be null when the recent-blocks sample
+    // saw zero Swap events. Treat null as unknown+flagged rather than 0.
+    // This mirrors BSC's `lp-unknown` pattern (commit ee4844b).
+    if (enr.volume5mUsd === null) {
+      flags.push('vol-unknown');
+      this.log.info('warn: no recent swap sample — flagging vol-unknown', { pool, symbol: enr.symbol });
+    } else if (!(enr.volume5mUsd >= t.minVolume5mUsd)) {
+      this.log.info('reject: vol below floor', { pool, symbol: enr.symbol, volume5mUsd: enr.volume5mUsd });
+      return;
+    }
+    if (enr.txns5m === null) {
+      flags.push('tx-unknown');
+    } else if (!(enr.txns5m >= t.minTxns5m)) {
+      this.log.info('reject: txns below floor', { pool, symbol: enr.symbol, txns5m: enr.txns5m });
+      return;
+    }
+
+    // Holder concentration is null on the on-chain path (we don't fetch
+    // holder data here — too expensive in CU). Skip the gate; the topN
+    // share will simply not contribute to the score.
+    if (enr.holders.topNShare !== null && enr.holders.topNShare * 100 > t.maxTop5HoldersPct) {
+      this.log.info('reject: top5 concentration too high', {
+        pool, symbol: enr.symbol,
+        topNSharePct: (enr.holders.topNShare * 100).toFixed(1),
+      });
+      return;
+    }
+    if (enr.holders.topNShare === null) flags.push('holders-unknown');
+
+    // ─── GoPlus security check (Base = chainId 8453) ─────────────────────
     const security = await goPlusCheck(this.config.chainId, tokenAddress);
-    const flags = [];
     if (security && !security.error) {
       if (security.isHoneypot)       { this.log.info('reject: honeypot', { tokenAddress, symbol: enr.symbol }); return; }
       if (security.sellTax > 10)     { this.log.info('reject: sell tax > 10%', { tokenAddress, symbol: enr.symbol, sellTax: security.sellTax }); return; }
@@ -190,10 +220,7 @@ class Pipeline {
       this.log.warn('goplus error', { tokenAddress, error: security.error });
     }
 
-    // Deployer analysis — we need the deployer wallet, not the token contract.
-    // For now we approximate by passing the token address; the deployer module
-    // looks up the wallet that funded/created the token via Alchemy transfer
-    // history. If we can't resolve, score will be neutral 12.
+    // ─── Deployer analysis ───────────────────────────────────────────────
     const deployer = await analyzeDeployer(this.config.chainId, tokenAddress);
     if (deployer.ageDays !== null && deployer.ageDays < t.minDeployerAgeDays) {
       this.log.info('reject: deployer too young', {
@@ -205,20 +232,25 @@ class Pipeline {
       this.log.info('reject: deployer rug history', { tokenAddress, symbol: enr.symbol });
       return;
     }
+    // Optional soft flag: even a deployer that clears the floor (≥3d on Base)
+    // is worth noting if it's still under a week old.
+    if (deployer.ageDays !== null && deployer.ageDays < 7) {
+      flags.push(`deployer-fresh ${deployer.ageDays}d`);
+    }
 
-    // Compute holder count (DEX Screener doesn't expose it on Base)
+    // ─── Score ───────────────────────────────────────────────────────────
     const holderCount = Number.isInteger(enr.holders.count) ? enr.holders.count : null;
-
-    // Score
     const scoring = calculateScore({
       liquidityUsd: enr.liquidityUsd,
-      volume5mUsd : enr.volume5mUsd,
+      // For scoring purposes, treat unknown volume as 0 so the volume axis
+      // contributes nothing. Threshold gate is already handled above.
+      volume5mUsd : enr.volume5mUsd == null ? 0 : enr.volume5mUsd,
       deployer,
       holders     : { count: holderCount, topNShare: enr.holders.topNShare },
       tiers       : this.config.tiers,
     });
 
-    // Build the unified alert
+    // ─── Build alert ─────────────────────────────────────────────────────
     const alert = {
       chain        : 'base',
       tokenAddress,
@@ -227,8 +259,9 @@ class Pipeline {
       name         : enr.name   || enr.symbol || 'Unknown',
       ageMinutes   : Number.isFinite(enr.ageMinutes) ? enr.ageMinutes : 0,
       liquidityUsd : enr.liquidityUsd,
-      volume5mUsd  : enr.volume5mUsd,
-      txns5m       : Math.trunc(enr.txns5m),
+      // Null vol/tx need to be serialised as 0 for the alert schema.
+      volume5mUsd  : enr.volume5mUsd == null ? 0 : enr.volume5mUsd,
+      txns5m       : enr.txns5m     == null ? 0 : Math.trunc(enr.txns5m),
       holderCount,
       riskScore    : scoring.riskScore,
       subScores    : scoring.subScores,
@@ -255,6 +288,7 @@ class Pipeline {
       volume5mUsd : alert.volume5mUsd,
       txns5m      : alert.txns5m,
       ageMinutes  : alert.ageMinutes,
+      flags       : alert.flags,
       pool,
     });
     await this.dispatch(alert);

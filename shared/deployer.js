@@ -30,6 +30,7 @@
 const fs   = require('fs');
 const path = require('path');
 const { createLogger } = require('./logger');
+const { alchemyRpc }   = require('./rpc');
 
 const log = createLogger('deployer');
 
@@ -39,8 +40,8 @@ const TTL_MS     = 24 * 60 * 60 * 1000;
 const TIMEOUT_MS = parseInt(process.env.EXPLORER_TIMEOUT_MS, 10) || 6000;
 
 const CHAINS = {
-  8453: { name: 'base', alchemySub: 'base-mainnet', ankrChain: 'base' },
-  56  : { name: 'bsc',  alchemySub: 'bnb-mainnet',  ankrChain: 'bsc'  },
+  8453: { name: 'base', alchemySub: 'base-mainnet', ankrChain: 'base', governorKey: 'base' },
+  56  : { name: 'bsc',  alchemySub: 'bnb-mainnet',  ankrChain: 'bsc',  governorKey: 'bsc'  },
 };
 
 // ─── Cache ───────────────────────────────────────────────────────────────────
@@ -116,20 +117,29 @@ async function viaAlchemy(chain, address) {
   if (!apiKey) return { error: 'no_alchemy_key' };
   const url = `https://${chain.alchemySub}.g.alchemy.com/v2/${apiKey}`;
 
-  // 1) First outbound external tx, ascending — wallet age proxy.
-  const firstTxRes = await postJson(url, {
-    jsonrpc: '2.0', id: 1, method: 'alchemy_getAssetTransfers',
-    params: [{
-      fromAddress: address,
-      category   : ['external'],
-      order      : 'asc',
-      maxCount   : '0x1',
-      withMetadata: true,
-    }],
-  });
-  if (firstTxRes.error) return { error: `alchemy:firstTx:${firstTxRes.error}` };
+  // Both calls below cost 120 CU each — they go through the per-chain CU
+  // governor (shared/rpc.js) so the deployer module can't blow past the
+  // 480 CU/s ceiling when many evaluations land at once.
 
-  const transfers = (firstTxRes.ok && firstTxRes.ok.transfers) || [];
+  // 1) First outbound external tx, ascending — wallet age proxy.
+  let transfers;
+  try {
+    const result = await alchemyRpc({
+      url, chain: chain.governorKey, timeoutMs: TIMEOUT_MS,
+      method: 'alchemy_getAssetTransfers',
+      params: [{
+        fromAddress: address,
+        category   : ['external'],
+        order      : 'asc',
+        maxCount   : '0x1',
+        withMetadata: true,
+      }],
+    });
+    transfers = (result && result.transfers) || [];
+  } catch (err) {
+    return { error: `alchemy:firstTx:${err.message}` };
+  }
+
   let ageDays = null;
   if (transfers.length && transfers[0].metadata && transfers[0].metadata.blockTimestamp) {
     const tsMs = Date.parse(transfers[0].metadata.blockTimestamp);
@@ -138,19 +148,24 @@ async function viaAlchemy(chain, address) {
 
   // 2) Contract creations = external transfers where `to` is null.
   // Alchemy returns these in the same `external` category — we ask for up to 100.
-  const creationsRes = await postJson(url, {
-    jsonrpc: '2.0', id: 2, method: 'alchemy_getAssetTransfers',
-    params: [{
-      fromAddress: address,
-      category   : ['external'],
-      order      : 'asc',
-      maxCount   : '0x64', // 100
-      withMetadata: true,
-    }],
-  });
-  if (creationsRes.error) return { error: `alchemy:creations:${creationsRes.error}` };
+  let all;
+  try {
+    const result = await alchemyRpc({
+      url, chain: chain.governorKey, timeoutMs: TIMEOUT_MS,
+      method: 'alchemy_getAssetTransfers',
+      params: [{
+        fromAddress: address,
+        category   : ['external'],
+        order      : 'asc',
+        maxCount   : '0x64', // 100
+        withMetadata: true,
+      }],
+    });
+    all = (result && result.transfers) || [];
+  } catch (err) {
+    return { error: `alchemy:creations:${err.message}` };
+  }
 
-  const all = (creationsRes.ok && creationsRes.ok.transfers) || [];
   const creationTimestamps = all
     .filter((t) => t.to == null || t.to === '' || t.to === '0x')
     .map((t) => (t.metadata && t.metadata.blockTimestamp)

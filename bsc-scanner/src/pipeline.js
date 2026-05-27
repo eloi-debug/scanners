@@ -231,6 +231,12 @@ class Pipeline {
       this.log.info('reject: deployer rug history', { tokenAddress, symbol: enr.symbol });
       return;
     }
+    // Soft signal: deployer cleared the floor (0d) but is still under a week
+    // old — surface that on the alert so the reader can apply their own
+    // judgement on freshness-vs-rug risk.
+    if (deployer.ageDays !== null && deployer.ageDays < 7) {
+      flags.push(`deployer-fresh ${deployer.ageDays}d`);
+    }
 
     // 5. Score
     const scoring = calculateScore({

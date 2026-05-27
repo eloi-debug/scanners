@@ -9,11 +9,15 @@
  *   - v2 variant is 'pancake-v2' (PancakeSwap v2 = UniV2 fork → getReserves())
  *   - v3 variant is 'pancake-v3' (PancakeSwap v3 = UniV3 fork → liquidity())
  *
+ * All RPC routes through shared/rpc.js::alchemyRpc() so the per-chain CU
+ * governor applies. governor key = 'bsc'.
+ *
  * Selectors are universal (Solidity ABI is chain-agnostic).
  */
 
 const EventEmitter = require('events');
 const { createLogger } = require('../../shared/logger');
+const { alchemyRpc }   = require('../../shared/rpc');
 
 const log = createLogger('liq-watcher');
 
@@ -29,6 +33,7 @@ class LiquidityWatcher extends EventEmitter {
   }) {
     super();
     this.url             = `https://bnb-mainnet.g.alchemy.com/v2/${alchemyApiKey}`;
+    this.chain           = 'bsc';
     this.watchWindowMs   = watchWindowMs;
     this.watchIntervalMs = watchIntervalMs;
     this.timeoutMs       = timeoutMs;
@@ -83,20 +88,25 @@ class LiquidityWatcher extends EventEmitter {
 
       const entries = [...this.watching.entries()];
 
-      const calls = entries.map(([pool, entry], i) => ({
-        jsonrpc: '2.0',
-        id     : i,
-        method : 'eth_call',
-        params : [{
-          to  : pool,
-          data: entry.payload.variant === 'pancake-v2'
-            ? SELECTOR_GET_RESERVES
-            : SELECTOR_LIQUIDITY,
-        }, 'latest'],
-      }));
-
-      const results = await this._post(calls);
-      if (!results || !Array.isArray(results)) {
+      let results;
+      try {
+        results = await alchemyRpc({
+          url: this.url, chain: this.chain, timeoutMs: this.timeoutMs,
+          batch: entries.map(([pool, entry]) => ({
+            method: 'eth_call',
+            params: [{
+              to  : pool,
+              data: entry.payload.variant === 'pancake-v2'
+                ? SELECTOR_GET_RESERVES
+                : SELECTOR_LIQUIDITY,
+            }, 'latest'],
+          })),
+        });
+      } catch (err) {
+        log.warn('batch RPC failed', { error: err.message });
+        return;
+      }
+      if (!Array.isArray(results)) {
         log.warn('batch RPC returned non-array', { type: typeof results });
         return;
       }
@@ -106,7 +116,7 @@ class LiquidityWatcher extends EventEmitter {
 
       for (let i = 0; i < entries.length; i += 1) {
         const [pool, entry] = entries[i];
-        const r = byId.get(i);
+        const r = byId.get(i) || results[i];
         if (!r) continue;
         if (r.error) {
           log.debug('eth_call error', { pool, error: r.error.message });
@@ -130,40 +140,20 @@ class LiquidityWatcher extends EventEmitter {
   }
 
   async _checkOne(pool, variant) {
-    const call = {
-      jsonrpc: '2.0', id: 1, method: 'eth_call',
-      params : [{
-        to  : pool,
-        data: variant === 'pancake-v2' ? SELECTOR_GET_RESERVES : SELECTOR_LIQUIDITY,
-      }, 'latest'],
-    };
     try {
-      const res = await this._post(call);
-      if (!res || res.error || !res.result) return false;
-      return this._hasLiquidity(res.result, variant);
+      const r = await alchemyRpc({
+        url: this.url, chain: this.chain, timeoutMs: this.timeoutMs,
+        method: 'eth_call',
+        params: [{
+          to  : pool,
+          data: variant === 'pancake-v2' ? SELECTOR_GET_RESERVES : SELECTOR_LIQUIDITY,
+        }, 'latest'],
+      });
+      if (!r) return false;
+      return this._hasLiquidity(r, variant);
     } catch (err) {
       log.debug('checkOne threw', { pool, error: err.message });
       return false;
-    }
-  }
-
-  async _post(body) {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), this.timeoutMs);
-    try {
-      const res = await fetch(this.url, {
-        method : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body   : JSON.stringify(body),
-        signal : ctrl.signal,
-      });
-      if (!res.ok) return null;
-      return await res.json();
-    } catch (err) {
-      log.debug('post failed', { error: err.name === 'AbortError' ? 'timeout' : err.message });
-      return null;
-    } finally {
-      clearTimeout(t);
     }
   }
 

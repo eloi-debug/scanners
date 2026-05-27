@@ -21,6 +21,10 @@
  *     to ~50 calls in a single HTTP round-trip, so even 50 watched pools cost
  *     1 request per cycle.
  *
+ * All RPC routes through shared/rpc.js::alchemyRpc() so the per-chain CU
+ * governor applies. eth_call costs 26 CU per call; a 30-pool batch tick
+ * costs 780 CU and the governor will throttle to stay under 480 CU/s.
+ *
  * Two pool families:
  *   - Aerodrome v2 (UniswapV2-style) pairs       → getReserves()  selector 0x0902f1ac
  *   - Uniswap v3 / Slipstream concentrated pools → liquidity()    selector 0x1a686502
@@ -30,6 +34,7 @@
 
 const EventEmitter = require('events');
 const { createLogger } = require('../../shared/logger');
+const { alchemyRpc }   = require('../../shared/rpc');
 
 const log = createLogger('liq-watcher');
 
@@ -44,13 +49,14 @@ class LiquidityWatcher extends EventEmitter {
     timeoutMs       = 8_000,         // per-RPC timeout
   }) {
     super();
-    this.url            = `https://base-mainnet.g.alchemy.com/v2/${alchemyApiKey}`;
-    this.watchWindowMs  = watchWindowMs;
+    this.url             = `https://base-mainnet.g.alchemy.com/v2/${alchemyApiKey}`;
+    this.chain           = 'base';
+    this.watchWindowMs   = watchWindowMs;
     this.watchIntervalMs = watchIntervalMs;
-    this.timeoutMs      = timeoutMs;
-    this.watching       = new Map(); // pool (lowercased) → { addedAt, payload }
-    this.timer          = null;
-    this.tickInFlight   = false;
+    this.timeoutMs       = timeoutMs;
+    this.watching        = new Map(); // pool (lowercased) → { addedAt, payload }
+    this.timer           = null;
+    this.tickInFlight    = false;
   }
 
   start() {
@@ -78,7 +84,7 @@ class LiquidityWatcher extends EventEmitter {
     // same transaction as createPool.
     const hasLiq = await this._checkOne(poolLower, payload.variant);
     if (hasLiq) {
-      log.info('liquidity present on first check \u2192 ready', { pool: poolLower });
+      log.info('liquidity present on first check → ready', { pool: poolLower });
       this.watching.delete(poolLower);
       this.emit('ready', payload);
     }
@@ -107,32 +113,38 @@ class LiquidityWatcher extends EventEmitter {
 
       const entries = [...this.watching.entries()];
 
-      // Build a single batched JSON-RPC request
-      const calls = entries.map(([pool, entry], i) => ({
-        jsonrpc: '2.0',
-        id     : i,
-        method : 'eth_call',
-        params : [{
-          to  : pool,
-          data: entry.payload.variant === 'aerodrome-v2'
-            ? SELECTOR_GET_RESERVES
-            : SELECTOR_LIQUIDITY,
-        }, 'latest'],
-      }));
-
-      const results = await this._post(calls);
-      if (!results || !Array.isArray(results)) {
+      // Batched JSON-RPC via the CU governor.
+      let results;
+      try {
+        results = await alchemyRpc({
+          url: this.url, chain: this.chain, timeoutMs: this.timeoutMs,
+          batch: entries.map(([pool, entry]) => ({
+            method: 'eth_call',
+            params: [{
+              to  : pool,
+              data: entry.payload.variant === 'aerodrome-v2'
+                ? SELECTOR_GET_RESERVES
+                : SELECTOR_LIQUIDITY,
+            }, 'latest'],
+          })),
+        });
+      } catch (err) {
+        log.warn('batch RPC failed', { error: err.message });
+        return;
+      }
+      if (!Array.isArray(results)) {
         log.warn('batch RPC returned non-array', { type: typeof results });
         return;
       }
 
-      // results may come back out of order — use the `id` field
+      // alchemyRpc batch returns responses indexed by position; ids match
+      // their index. Match defensively in case the upstream reorders.
       const byId = new Map();
       for (const r of results) byId.set(r.id, r);
 
       for (let i = 0; i < entries.length; i += 1) {
         const [pool, entry] = entries[i];
-        const r = byId.get(i);
+        const r = byId.get(i) || results[i];
         if (!r) continue;
         if (r.error) {
           log.debug('eth_call error', { pool, error: r.error.message });
@@ -142,8 +154,8 @@ class LiquidityWatcher extends EventEmitter {
           this.watching.delete(pool);
           log.info('liquidity arrived', {
             pool,
-            variant     : entry.payload.variant,
-            waitedSec   : Math.round((Date.now() - entry.addedAt) / 1000),
+            variant   : entry.payload.variant,
+            waitedSec : Math.round((Date.now() - entry.addedAt) / 1000),
           });
           this.emit('ready', entry.payload);
         }
@@ -157,41 +169,20 @@ class LiquidityWatcher extends EventEmitter {
 
   // ─── Single-pool check used on initial watch() ───────────────────────────
   async _checkOne(pool, variant) {
-    const call = {
-      jsonrpc: '2.0', id: 1, method: 'eth_call',
-      params: [{
-        to: pool,
-        data: variant === 'aerodrome-v2' ? SELECTOR_GET_RESERVES : SELECTOR_LIQUIDITY,
-      }, 'latest'],
-    };
     try {
-      const res = await this._post(call);
-      if (!res || res.error || !res.result) return false;
-      return this._hasLiquidity(res.result, variant);
+      const r = await alchemyRpc({
+        url: this.url, chain: this.chain, timeoutMs: this.timeoutMs,
+        method: 'eth_call',
+        params: [{
+          to  : pool,
+          data: variant === 'aerodrome-v2' ? SELECTOR_GET_RESERVES : SELECTOR_LIQUIDITY,
+        }, 'latest'],
+      });
+      if (!r) return false;
+      return this._hasLiquidity(r, variant);
     } catch (err) {
       log.debug('checkOne threw', { pool, error: err.message });
       return false;
-    }
-  }
-
-  // ─── HTTP helper (handles batch + single, with timeout) ──────────────────
-  async _post(body) {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), this.timeoutMs);
-    try {
-      const res = await fetch(this.url, {
-        method : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body   : JSON.stringify(body),
-        signal : ctrl.signal,
-      });
-      if (!res.ok) return null;
-      return await res.json();
-    } catch (err) {
-      log.debug('post failed', { error: err.name === 'AbortError' ? 'timeout' : err.message });
-      return null;
-    } finally {
-      clearTimeout(t);
     }
   }
 

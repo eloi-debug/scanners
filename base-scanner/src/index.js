@@ -26,10 +26,11 @@ const { createDispatcher } = require('../../shared/highConviction');
 const { sendText }    = require('../../shared/telegram');
 const { createLogger } = require('../../shared/logger');
 const { recordAlert } = require('../../digest/src/recorder');
+const { PriceOracle } = require('../../shared/priceOracle');
 
 const log = createLogger('base-scanner');
 
-let storage, heartbeat, listener, pipeline, watcher;
+let storage, heartbeat, listener, pipeline, watcher, oracle;
 let shuttingDown = false;
 let keepAlive   = null;
 
@@ -65,21 +66,32 @@ async function main() {
     return rawDispatcher(alert);
   };
 
-  // 4. Pipeline
+  // 4. Price oracle (on-chain WETH/USDC slot0, refresh every 5 min)
+  //    Resolved here once and shared with the pipeline so the on-chain
+  //    enricher can value liquidity + swap volume in USD without any
+  //    3rd-party price API. CU cost: 26 (resolve) + 26 (token0) + 26
+  //    (first slot0) at startup, then 26 every 5 minutes ≈ 0.087 CU/s.
+  const alchemyUrl = `https://base-mainnet.g.alchemy.com/v2/${config.alchemyApiKey}`;
+  oracle = new PriceOracle({ chain: 'base', url: alchemyUrl });
+  await oracle.start();
+
+  // 5. Pipeline (needs oracle + alchemyUrl for the on-chain enricher)
   pipeline = new Pipeline({
     config,
     storage,
     dispatch: dispatcher,
+    oracle,
+    alchemyUrl,
   });
   pipeline.start();
 
-  // 5. Liquidity watcher (sits between listener and pipeline)
+  // 6. Liquidity watcher (sits between listener and pipeline)
   watcher = new LiquidityWatcher({ alchemyApiKey: config.alchemyApiKey });
   watcher.on('ready', (payload) => pipeline.onLiquidityReady(payload));
   watcher.on('expired', ({ pool }) => log.info('watch expired (no liquidity)', { pool }));
   watcher.start();
 
-  // 6. Listener — routes events through pipeline.prepareForWatch → watcher.
+  // 7. Listener — routes events through pipeline.prepareForWatch → watcher.
   listener = new BaseListener({
     alchemyApiKey: config.alchemyApiKey,
     factories    : config.factories,
@@ -92,7 +104,7 @@ async function main() {
   listener.on('disconnected', (info) => log.warn('listener disconnected', info));
   listener.start();
 
-  // 6. Status ping (best-effort — does not block startup)
+  // 8. Status ping (best-effort — does not block startup)
   try {
     if (!config.dryRun) {
       await sendText(config.baseChatId,
@@ -120,6 +132,7 @@ async function shutdown(signal) {
   try { if (listener)  listener.stop(); }   catch (err) { log.warn('listener stop',  { error: err.message }); }
   try { if (watcher)   watcher.stop(); }    catch (err) { log.warn('watcher stop',   { error: err.message }); }
   try { if (pipeline)  pipeline.stop(); }   catch (err) { log.warn('pipeline stop',  { error: err.message }); }
+  try { if (oracle)    oracle.stop(); }     catch (err) { log.warn('oracle stop',    { error: err.message }); }
   try { if (heartbeat) heartbeat.stop(); }  catch (err) { log.warn('heartbeat stop', { error: err.message }); }
   try { if (storage)   storage.stop(); }    catch (err) { log.warn('storage stop',   { error: err.message }); }
   // Give pending IO 2s to drain

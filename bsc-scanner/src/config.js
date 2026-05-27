@@ -70,7 +70,12 @@ const config = Object.freeze({
     maxTop10HoldersPct  : floatEnv('BSC_MAX_TOP10_HOLDERS_PCT',     50),
     maxSellTaxPct       : floatEnv('BSC_MAX_SELL_TAX_PCT',           5),
     minLpLockedPct      : floatEnv('BSC_MIN_LP_LOCKED_PCT',         30),
-    minDeployerAgeDays  : intEnv  ('BSC_MIN_DEPLOYER_AGE_DAYS',      3),
+    // 2026-05-27: dropped 3 → 0 after 43h funnel showed 179/2510 candidates
+    // rejected at this gate, more than any other late-stage filter. We still
+    // flag fresh deployers (<7d) in the alert via the `deployer-fresh` flag,
+    // so the signal is preserved without blocking legitimate brand-new
+    // launches.
+    minDeployerAgeDays  : intEnv  ('BSC_MIN_DEPLOYER_AGE_DAYS',      0),
   }),
 
   // Pipeline timing — buffer for DEX Screener indexer after liquidity arrives.
