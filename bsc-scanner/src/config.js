@@ -66,16 +66,20 @@ const config = Object.freeze({
     minLiquidityUsd     : floatEnv('BSC_MIN_LIQUIDITY_USD',      3_000),
     minVolume5mUsd      : floatEnv('BSC_MIN_VOLUME_5M_USD',      1_000),
     minTxns5m           : intEnv  ('BSC_MIN_TXNS_5M',               15),
-    maxAgeMinutes       : intEnv  ('BSC_MAX_AGE_MINUTES',           30),
+    // 2026-05-28: added min age floor at 30m (was: only max). The 0-min floor
+    // was letting rug-bait through in the 3-min window. Matches the Solana
+    // scanner's behaviour — give the launch time to settle before alerting.
+    minAgeMinutes       : intEnv  ('BSC_MIN_AGE_MINUTES',           30),
+    maxAgeMinutes       : intEnv  ('BSC_MAX_AGE_MINUTES',           90),
     maxTop10HoldersPct  : floatEnv('BSC_MAX_TOP10_HOLDERS_PCT',     50),
     maxSellTaxPct       : floatEnv('BSC_MAX_SELL_TAX_PCT',           5),
+    // 2026-05-28: keep hard floor at 30 (already in place), but pipeline now
+    // also HARD rejects when GoPlus returns no LP data at all (was: soft flag).
+    // That `lp-unknown` path was the dominant leak in the 28-05 rug flood.
     minLpLockedPct      : floatEnv('BSC_MIN_LP_LOCKED_PCT',         30),
-    // 2026-05-27: dropped 3 → 0 after 43h funnel showed 179/2510 candidates
-    // rejected at this gate, more than any other late-stage filter. We still
-    // flag fresh deployers (<7d) in the alert via the `deployer-fresh` flag,
-    // so the signal is preserved without blocking legitimate brand-new
-    // launches.
-    minDeployerAgeDays  : intEnv  ('BSC_MIN_DEPLOYER_AGE_DAYS',      0),
+    // 2026-05-28: 0 → 3 revert. The 3→0 relaxation on 2026-05-27 invited every
+    // fresh-wallet rug deployer. Restoring the 3-day floor; <7d still flagged.
+    minDeployerAgeDays  : intEnv  ('BSC_MIN_DEPLOYER_AGE_DAYS',      3),
   }),
 
   // Pipeline timing — buffer for DEX Screener indexer after liquidity arrives.

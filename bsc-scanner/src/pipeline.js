@@ -148,6 +148,31 @@ class Pipeline {
       this.log.info('reject: age too old', { pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes });
       return;
     }
+    // 2026-05-28: hard min-age floor. The 0-min lower bound was letting fresh
+    // rugs through in the 3-min window. If the pool isn't old enough yet,
+    // DEFER — don't reject — because prepareForWatch already markSeen'd it
+    // (line 76) and we'd never see it again. Re-run _evaluate after enough
+    // time has elapsed to put us past the floor.
+    if (t.minAgeMinutes != null && enr.ageMinutes !== null && enr.ageMinutes < t.minAgeMinutes) {
+      const waitSec = Math.ceil((t.minAgeMinutes - enr.ageMinutes) * 60);
+      // Cap deferral at maxAgeMinutes so we never queue beyond the upper bound.
+      const capSec = Math.max(0, (t.maxAgeMinutes - enr.ageMinutes) * 60);
+      const sleepSec = Math.min(waitSec, capSec);
+      if (sleepSec <= 0) {
+        this.log.info('reject: age window exhausted', { pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes });
+        return;
+      }
+      this.log.info('defer: under min-age floor — will re-evaluate', {
+        pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes,
+        floor: t.minAgeMinutes, sleepSec,
+      });
+      setTimeout(() => {
+        this._evaluate(payload).catch((err) => {
+          this.log.error('deferred evaluation failed', { pool, error: err.message });
+        });
+      }, sleepSec * 1000).unref();
+      return;
+    }
     if (!(enr.liquidityUsd >= t.minLiquidityUsd)) {
       this.log.info('reject: liq below floor', { pool, symbol: enr.symbol, liquidityUsd: enr.liquidityUsd });
       return;
@@ -187,11 +212,16 @@ class Pipeline {
     // of brand-new BSC pools is sparse and we don't want to silently drop
     // every fresh launch. The flag will appear in the alert so you can
     // manually verify lock status on Bscscan / PinkLock.
+    // 2026-05-28: lp-unknown is now a HARD reject. Previously this was a soft
+    // flag, but the 28-05 rug flood showed that pools with no GoPlus lock data
+    // are overwhelmingly fresh rugs (real launches index within minutes). If
+    // you ever need to manually whitelist, set BSC_MIN_LP_LOCKED_PCT=0 and
+    // remove this branch in a config-override commit.
     if (sec.lpLockedPct === null) {
-      this.log.info('warn: no LP holder data — continuing with flag', {
+      this.log.info('reject: no LP holder data', {
         tokenAddress, symbol: enr.symbol,
       });
-      flags.push('lp-unknown');
+      return;
     } else if (sec.lpLockedPct < t.minLpLockedPct) {
       this.log.info('reject: LP lock too low', {
         tokenAddress, symbol: enr.symbol,

@@ -77,7 +77,10 @@ const config = Object.freeze({
     minTxns5m           : intEnv('BASE_MIN_TXNS_5M', 12),
     maxAgeMinutes       : intEnv('BASE_MAX_AGE_MINUTES', 20),
     maxTop5HoldersPct   : floatEnv('BASE_MAX_TOP5_HOLDERS_PCT', 40),
-    minDeployerAgeDays  : intEnv('BASE_MIN_DEPLOYER_AGE_DAYS', 3),
+    // Hard floor at 0 (every brand-new pool has a fresh deployer at t=0).
+    // 3-day floor was killing >90% of pools in the 12h sample. Pipeline
+    // adds a soft `deployer-fresh Nd` flag when ageDays<7 for context.
+    minDeployerAgeDays  : intEnv('BASE_MIN_DEPLOYER_AGE_DAYS', 0),
   }),
 
   // Pipeline timing
