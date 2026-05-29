@@ -17,9 +17,10 @@
  * `chain: 'hyperliquid'` so the per-chain singleton applies uniformly.
  */
 
-require('dotenv').config();
-
 const path = require('path');
+// Load central .env at ~/scanners/.env regardless of CWD or systemd EnvironmentFile state.
+// Falls back gracefully if file absent (process.env still wins).
+require('dotenv').config({ path: path.resolve(__dirname, '..', '..', '.env') });
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
