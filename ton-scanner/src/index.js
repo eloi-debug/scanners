@@ -126,6 +126,20 @@ async function main() {
   pipeline = new Pipeline({ config, storage, dispatch: dispatcher });
   pipeline.start();
 
+  // 5b. Status ping — fired BEFORE pollers' first cycle so it lands immediately
+  //     on boot (mirrors tron-scanner pattern). Best-effort; swallow errors.
+  try {
+    if (!config.dryRun) {
+      await sendText(
+        config.alphaChatId,
+        `💎 TON scanner online (${new Date().toISOString()}, liq ≥ $${config.thresholds.minLiquidityUsd}, age ≤ ${config.thresholds.maxAgeMinutes}m)`,
+        { botToken: config.telegramBotToken },
+      );
+    }
+  } catch (err) {
+    log.warn('startup ping failed', { error: err.message });
+  }
+
   // 6. STON.fi poller — also drives the TON/USD price cache off the same
   //    /v1/pools response (no extra HTTP).
   stonfi = new StonfiPoller({
@@ -148,19 +162,6 @@ async function main() {
   });
   dedust.on('newPool', (evt) => pipeline.onNewPool(evt));
   await dedust.start();
-
-  // 8. Status ping — best-effort.
-  try {
-    if (!config.dryRun) {
-      await sendText(
-        config.alphaChatId,
-        `💎 TON scanner online (${new Date().toISOString()}, liq ≥ $${config.thresholds.minLiquidityUsd}, age ≤ ${config.thresholds.maxAgeMinutes}m)`,
-        { botToken: config.telegramBotToken },
-      );
-    }
-  } catch (err) {
-    log.warn('startup ping failed', { error: err.message });
-  }
 
   // Belt-and-suspenders keep-alive (matches base/bsc/hyperliquid pattern).
   keepAlive = setInterval(() => { /* heartbeat */ }, 60_000);
