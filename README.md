@@ -15,6 +15,10 @@ scanners/
 ├── hyperliquid-scanner/ # Phase 3 — native CLOB, no AMM
 ├── ton-scanner/         # Phase 4 — DeDust + STON.fi via TonCenter SSE
 ├── tron-scanner/        # Phase 5 — SunPump graduation events
+├── digest/              # End-of-day / weekly / monthly Telegram digest
+│                       #   - reads alerts from base + bsc + solscanner
+│                       #   - sends 4 PM EDT EOD report to its own Telegram chat
+│                       #   - see digest/README.md for the full design
 ├── deploy-all.sh        # pull + restart every active scanner
 ├── monitor.js           # heartbeat freshness check (exit 1 on stale)
 └── README.md            # this file
@@ -214,6 +218,46 @@ sudo visudo -f /etc/sudoers.d/scanners
 # Add (replace agencyboldsights if your user differs):
 agencyboldsights ALL=(root) NOPASSWD: /bin/systemctl restart base-scanner.service, /bin/systemctl restart bsc-scanner.service, /bin/systemctl restart hyperliquid-scanner.service, /bin/systemctl restart ton-scanner.service, /bin/systemctl restart tron-scanner.service, /bin/systemctl is-active *
 ```
+
+---
+
+## Digest service
+
+A cross-scanner reporting layer lives in [`digest/`](./digest/README.md). It is
+**not** a chain scanner — it's a downstream consumer that turns alerts into
+daily / weekly / monthly Telegram reports.
+
+```
+  base-scanner   ─┐
+  bsc-scanner    ─┼─▶ digest/data/digest.db ─▶ 4 PM EDT digest ─▶ Telegram
+  solscanner     ─┘    (SQLite, better-sqlite3)
+         (via digestRecorder.js bridge)
+```
+
+- Each chain scanner calls `recordAlert(alert)` synchronously before its raw
+  Telegram dispatch. The recorder accepts both the unified base/bsc alert
+  shape and the nested solscanner shape, dedupes on
+  `(chain, token_address, detected_at)`, and **never throws** — if it fails,
+  the alert still goes out.
+- A separate hourly tracker (`digest/src/tracker.js`) polls DexScreener for
+  every recorded alert over a 48 h horizon to capture peak / trough prices.
+- The 4 PM America/Toronto cron (DST-aware via `Intl.DateTimeFormat`) renders
+  a 5-section report: **Activity · Volume Authenticity · Best & Worst ·
+  Performance · Survivors (>entry 6 h post-alert)**.
+- Runs under its own systemd unit `digest.service` with its own Telegram bot.
+  Env vars: `DIGEST_BOT_TOKEN`, `DIGEST_CHAT_ID`, `DIGEST_DB_PATH`,
+  `TRACKER_HORIZON_HOURS`, `TRACKER_INTERVAL_MS`, `DRY_RUN`.
+
+**Wiring on the VM**
+
+- `base-scanner/src/index.js` and `bsc-scanner/src/index.js` wrap their
+  dispatcher to call `recordAlert(alert)` before sending.
+- `solscanner/scanner.js` (sibling repo) loads the recorder via the
+  `DIGEST_RECORDER_PATH` env var. On the VM, point it at
+  `/home/agencyboldsights/scanners/digest/src/recorder`.
+
+Full operational docs — install, env, systemd unit, dry-run, schema — live in
+[`digest/README.md`](./digest/README.md).
 
 ---
 
