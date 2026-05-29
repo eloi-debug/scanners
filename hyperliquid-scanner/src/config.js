@@ -18,9 +18,10 @@
  */
 
 const path = require('path');
-// Load central .env at ~/scanners/.env regardless of CWD or systemd EnvironmentFile state.
-// Falls back gracefully if file absent (process.env still wins).
-require('dotenv').config({ path: path.resolve(__dirname, '..', '..', '.env') });
+// Load scanner-local .env at ~/scanners/hyperliquid-scanner/.env regardless of CWD.
+// Matches base/bsc convention (each scanner has its own .env).
+// dotenv silently ignores missing file; process.env (set by systemd EnvironmentFile) still wins.
+require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
