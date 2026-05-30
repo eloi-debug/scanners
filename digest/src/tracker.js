@@ -46,7 +46,10 @@ const backfillEntry = () => getDb().prepare(`
 `);
 
 async function snapshotOne(row) {
-  const live = await fetchPair(row.pair_address);
+  // Pass `chain` so dexscreener.js hits the chain-scoped endpoint
+  // (`/latest/dex/pairs/<chainId>/<pair>`). The un-scoped form 404s for
+  // every chain we scan.
+  const live = await fetchPair(row.pair_address, row.chain);
   if (!live) return { ok: false, alertId: row.id };
   let entry = row.entry_price;
   if (entry == null && live.priceUsd != null) {
