@@ -3,14 +3,16 @@
 /**
  * index.js — Tron scanner entrypoint.
  *
- *   SunPump bonding-contract event poller
+ *   SunPump bonding-contract event poller (TokenCreate only)
  *      │
- *      ├──► graduationTracker.onTokenCreate    (watchlist += new token)
- *      └──► graduationTracker.onTokenLaunched  → pipeline.onGraduation → dispatch
+ *      └──► graduationTracker.onTokenCreate    (watchlist += new token)
  *
- *   Belt-and-suspenders watchlist sweep (factory.getPair) inside
- *   graduationTracker also feeds pipeline.onGraduation if a TokenLaunched
- *   was missed.
+ *   Periodic watchlist sweep inside graduationTracker calls
+ *   SunSwapV2Factory.getPair(token, WTRX). A non-zero return = the token
+ *   graduated → pipeline.onGraduation → dispatch.
+ *
+ *   (There is no on-chain graduation event on the SunPump bonding contract;
+ *   the factory-sweep is the canonical graduation signal.)
  *
  * Telegram fan-out
  * ────────────────
@@ -138,7 +140,6 @@ async function main() {
     storage,
   });
   watcher.on('tokenCreate',   (ev) => tracker.onTokenCreate(ev));
-  watcher.on('tokenLaunched', (ev) => tracker.onTokenLaunched(ev));
   await watcher.start();
 
   // 8. Startup ping — best-effort, never fatal.

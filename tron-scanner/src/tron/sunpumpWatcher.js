@@ -1,28 +1,34 @@
 'use strict';
 
 /**
- * sunpumpWatcher.js — Poll the SunPump bonding-curve contract's event stream
- * and emit two event types upstream:
+ * sunpumpWatcher.js — Poll the SunPump bonding-curve contract's TokenCreate
+ * event stream and emit upstream:
  *
- *   'tokenCreate'    { tokenAddr, creator, createdAt, txId }
- *   'tokenLaunched'  { txId, blockTimestamp }
+ *   'tokenCreate'    { txId, blockTimestamp, blockNumber }
  *
- * We deliberately do NOT try to decode the SunPump events' `result` field —
- * TronGrid's /v1/contracts/{addr}/events endpoint returns `result: {}` for
- * this contract because the ABI for the event isn't registered with their
- * decoder. Instead we use the event_name + the transaction logs (decoded
- * later by graduationTracker via gettransactioninfobyid) to discover the
- * token / pair / creator addresses.
+ * NOTE: The contract emits exactly three event types in practice:
+ *   • TokenPurchased  (every buy on the curve)
+ *   • TokenSold       (every sell)
+ *   • TokenCreate     (new token launched on SunPump)
+ *
+ * There is NO `TokenLaunched` event. Graduation (bonding curve hits 100% →
+ * SunSwap V2 pair created) is detected by graduationTracker via the periodic
+ * factory.getPair() sweep on the watchlist — not by an event here.
+ *
+ * We deliberately do NOT try to decode the events' `result` field — TronGrid
+ * returns `result: {}` because the ABI isn't registered with their decoder.
+ * Instead we use the event_name + the transaction logs (decoded later by
+ * graduationTracker via gettransactioninfobyid) to discover the token /
+ * pair / creator addresses.
  *
  * Polling strategy
  * ────────────────
- *   - Every `sunpumpPollMs` (default 20 s) we GET the last 200 events on the
- *     bonding contract, ordered by block_timestamp DESC.
+ *   - Every `sunpumpPollMs` (default 20 s) we GET the last 50 TokenCreate
+ *     events server-side filtered (event_name=TokenCreate). This avoids the
+ *     TokenPurchased/TokenSold firehose drowning out TokenCreate in a 200-
+ *     event window.
  *   - We keep a `lastEventTimestamp` cursor in storage. New events are those
  *     whose `block_timestamp` is strictly greater than the cursor.
- *   - Old events still in the window (between cursor and the latest 200's
- *     oldest entry) are skipped — they were either processed previously or
- *     reside outside the relevant window.
  *   - We advance the cursor to the newest `block_timestamp` we saw in this
  *     batch so the next tick processes a contiguous slice.
  *
@@ -31,10 +37,6 @@
  *   - First boot: storage.load() seeded the cursor to `Date.now()`, so the
  *     watcher will only emit events that happen AFTER startup. No historical
  *     replay (and so no startup alert flood).
- *   - Slow tick (>200 events between polls): TokenLaunched is rare on Tron
- *     (1–10 per day typically); even a 5-minute outage will not lose them in
- *     a 200-event window. If we somehow get unlucky, the watchlist sweep in
- *     graduationTracker is the safety net.
  */
 
 const { EventEmitter } = require('events');
@@ -75,8 +77,11 @@ class SunpumpWatcher extends EventEmitter {
   async _tick() {
     this._running = true;
     try {
+      // Server-side filter to TokenCreate only. Purchases/sales hammer this
+      // contract (>10/sec) and would drown TokenCreate in any unfiltered
+      // window. SunPump emits TokenCreate maybe a few times per hour.
       const url = `${this.tronGridUrl}/v1/contracts/${this.bondingContract}` +
-                  `/events?limit=200&order_by=block_timestamp,desc`;
+                  `/events?event_name=TokenCreate&limit=50&order_by=block_timestamp,desc`;
       const r = await tronClient.getJson(url, { timeoutMs: 15_000 });
       if (!r.ok || !r.body || !Array.isArray(r.body.data)) {
         log.warn('sunpump poll failed', { status: r.status, error: r.error });
@@ -98,34 +103,24 @@ class SunpumpWatcher extends EventEmitter {
 
       let newestSeen = cursor;
       let createCount = 0;
-      let launchCount = 0;
 
       for (const ev of fresh) {
         if (ev.block_timestamp > newestSeen) newestSeen = ev.block_timestamp;
-        const name = ev.event_name;
-        if (name === 'TokenCreate') {
+        if (ev.event_name === 'TokenCreate') {
           this.emit('tokenCreate', {
             txId           : ev.transaction_id,
             blockTimestamp : ev.block_timestamp,
             blockNumber    : ev.block_number,
           });
           createCount += 1;
-        } else if (name === 'TokenLaunched') {
-          this.emit('tokenLaunched', {
-            txId           : ev.transaction_id,
-            blockTimestamp : ev.block_timestamp,
-            blockNumber    : ev.block_number,
-          });
-          launchCount += 1;
         }
-        // LaunchPending, TokenSold, TokenPurchased — ignored (TokenLaunched
-        // is the deterministic graduation signal).
       }
 
       if (newestSeen > cursor) this.storage.setLastEventTimestamp(newestSeen);
       log.info('sunpump tick', {
-        fresh: fresh.length, createCount, launchCount,
-        cursor: newestSeen, oldestInBatch: events[events.length - 1].block_timestamp,
+        fresh: fresh.length, createCount,
+        cursor: newestSeen,
+        oldestInBatch: events[events.length - 1].block_timestamp,
         newestInBatch: events[0].block_timestamp,
       });
     } finally {

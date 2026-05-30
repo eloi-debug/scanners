@@ -244,17 +244,24 @@ class GraduationTracker extends EventEmitter {
     this._sweepRunning = true;
     try {
       const entries = this.storage.watchlistEntries();
-      if (entries.length === 0) return;
+      if (entries.length === 0) {
+        log.info('sweep tick', { watchlistSize: 0, checked: 0, graduated: 0 });
+        return;
+      }
 
       // We cap the per-tick scan so we don't drain the token bucket. With a
       // 60s sweep and ~1.5 RPS budget left after the main poller, 8 calls per
       // sweep is comfortable.
       const SWEEP_CAP = 8;
       const slice = entries.slice(-SWEEP_CAP);   // oldest first → newest at end
+      let checked = 0;
+      let graduated = 0;
       for (const entry of slice) {
         if (this._stopped) return;
+        checked += 1;
         const pairAddr = await this._getPair(entry.tokenAddr, this.config.knownAddrs.WTRX);
         if (!pairAddr) continue;
+        graduated += 1;
         log.info('watchlist sweep: pair appeared (fallback graduation)', {
           tokenAddr: entry.tokenAddr, pairAddr, creator: entry.creator,
         });
@@ -263,12 +270,15 @@ class GraduationTracker extends EventEmitter {
           pairAddr,
           creator    : entry.creator,
           createdAt  : entry.createdAt,
-          gradAt     : Date.now(),    // best we can do — no TokenLaunched seen
+          gradAt     : Date.now(),    // best we can do — no graduation event exists
           gradTxId   : null,
           source     : 'WatchlistSweep',
         });
         this.storage.removeFromWatchlist(entry.tokenAddr);
       }
+      log.info('sweep tick', {
+        watchlistSize: entries.length, checked, graduated,
+      });
     } finally {
       this._sweepRunning = false;
     }
