@@ -145,9 +145,15 @@ const config = Object.freeze({
     '0xb8ce59fc3717ada4c02eadf9682a9e934f625ebb': 6,  // USDT0
   }),
 
-  // 5 HyperEVM factories (lowercased)
+  // 5 HyperEVM factories (lowercased) — verified live against
+  // @hyperswap-labs/addresses (chainId 999 = HYPEREVM) on 2026-05-30.
+  //
+  // hyperswap-v2 was previously set to 0x4df0...b79e which is the AREON
+  // chain factory address (Hyperswap's docs documented the Areon deployment
+  // in the same table). On HyperEVM mainnet that address has zero code.
+  // Correct mainnet V2 factory: 0x7244...1C48 (allPairsLength=3059 verified).
   factories: Object.freeze({
-    hyperswapV2 : '0x4df039804873717bff7d03694fb941cf0469b79e',
+    hyperswapV2 : '0x724412c00059bf7d6ee7d4a1d0d5cd4de3ea1c48',
     hyperswapV3 : '0xb1c0fa0b789320044a6f623cfe5ebda9562602e3',
     hybraV2     : '0x9c7397c9c5ecc400992843408d3a283fe9108009',
     hybraV3     : '0x2dc0ec0f0db8baf250ecccf268d7dfbf59346e5e',
@@ -155,9 +161,9 @@ const config = Object.freeze({
   }),
 
   // HyperSwap V2 router used for the honeypot eth_call sell simulation.
-  // (Per the project brief — used only for `swapExactTokensForETH` selector
-  //  reverts that map to "TRANSFER_FAILED" or similar.)
-  hyperswapV2Router : '0xda0f518d521e0de83fadc8500c2d21b6a6c39bf9',
+  // Real HyperEVM V2_ROUTER_ADDRESS from @hyperswap-labs/addresses.
+  // (Previous value 0xda0f...39bF9 was the Areon router; empty on HyperEVM.)
+  hyperswapV2Router : '0xb4a9c4e6ea8e2191d2fa5b380452a634fb21240a',
 
   // Scoring tiers — chain-specific overrides for shared/scoring.js.
   // HyperEVM uses the $3K floor (looser than Base $8K, BSC $10K) so the
