@@ -3,16 +3,14 @@
 /**
  * telegram.js — Telegram sender for eth-scanner (self-contained, federated).
  *
- *   - sendText(): plain-text message (boot pings, firehose lines, heartbeats).
- *   - sendAlert(): renders the unified ETH alert object to Markdown and sends.
+ *   - sendText(): plain-text message (boot pings, heartbeats).
+ *   - sendAlert(): renders a fully-enriched alert payload via formatAlert()
+ *     and sends it. HTML parse mode (token names with `*`/`_` break Markdown).
  *   - Throttles outbound sends to one every TELEGRAM_THROTTLE_MS (default
  *     600ms) per bot token — under Telegram's 30-msg/sec global and per-chat
  *     1-msg/sec limits with margin.
  *   - Native fetch (Node >= 20). No axios.
  *   - DRY_RUN=1/true => logs a preview, never calls the API.
- *
- * Mirrors scanners/shared/telegram.js formatting/throttle patterns, but lives
- * locally with no schema dependency.
  */
 
 const { createLogger } = require('./logger');
@@ -42,66 +40,182 @@ function getQueue(botToken) {
 function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
 // ─── Formatting helpers ──────────────────────────────────────────────────────
-function fmtUsd(v) {
-  if (!Number.isFinite(v)) return 'N/A';
-  if (v >= 1_000_000) return `$${(v / 1_000_000).toFixed(2)}M`;
-  if (v >= 1_000)     return `$${(v / 1_000).toFixed(1)}k`;
-  return `$${v.toFixed(0)}`;
-}
 
-function fmtAge(minutes) {
-  if (!Number.isFinite(minutes)) return 'N/A';
-  if (minutes < 1)  return `${Math.round(minutes * 60)}s`;
-  if (minutes < 60) return `${minutes.toFixed(1)}m`;
-  return `${(minutes / 60).toFixed(1)}h`;
-}
-
-function fmtPct(v) {
-  if (!Number.isFinite(v)) return 'N/A';
-  return `${v.toFixed(1)}%`;
+/**
+ * Format a USD amount:
+ *   < 1000   → $X.XX
+ *   < 1e6    → $12.5K
+ *   < 1e9    → $1.2M
+ *   ≥ 1e9    → $1.2B
+ * Non-finite / null → 'N/A'.
+ */
+function formatUsd(v) {
+  if (v == null || !Number.isFinite(v)) return 'N/A';
+  const abs = Math.abs(v);
+  if (abs >= 1e9) return `$${(v / 1e9).toFixed(1)}B`;
+  if (abs >= 1e6) return `$${(v / 1e6).toFixed(1)}M`;
+  if (abs >= 1e3) return `$${(v / 1e3).toFixed(1)}K`;
+  return `$${v.toFixed(2)}`;
 }
 
 /**
- * Escape Telegram legacy-Markdown active characters in user-derived strings.
- * (We use parse_mode=Markdown, not MarkdownV2.)
+ * Format an age given in SECONDS:
+ *   < 60s  → Xs
+ *   < 60m  → Xm
+ *   < 24h  → Xh Ym
+ *   else   → Xd Yh
+ * Non-finite / null → 'N/A'.
  */
-function escapeMd(s) {
-  return String(s ?? '').replace(/([_*\[\]\\`])/g, '\\$1');
+function formatAge(seconds) {
+  if (seconds == null || !Number.isFinite(seconds)) return 'N/A';
+  const s = Math.max(0, Math.floor(seconds));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) {
+    const remM = m % 60;
+    return `${h}h ${remM}m`;
+  }
+  const d = Math.floor(h / 24);
+  const remH = h % 24;
+  return `${d}d ${remH}h`;
+}
+
+/** Percentages with 0 decimals (signed for change). */
+function formatPct(v) {
+  if (v == null || !Number.isFinite(v)) return 'N/A';
+  return `${Math.round(v)}%`;
+}
+
+function formatChange(v) {
+  if (v == null || !Number.isFinite(v)) return 'N/A';
+  const r = Math.round(v);
+  return `${r >= 0 ? '+' : ''}${r}%`;
+}
+
+/** Escape HTML active characters for parse_mode=HTML. */
+function escapeHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 /**
- * Render an ETH alert object to a Telegram Markdown string.
- * Fields: name, symbol, tokenAddress, pairAddress, liquidityUsd, ageMinutes,
- *         top5HolderPct, devSharePct, variant, flags, links.
+ * Compute the flags array from an enriched payload + thresholds.
+ *   - high_top5: top5 ≥ MAX_TOP5_HOLDER_PCT (only firehose reaches here; alpha
+ *     would already be blocked).
+ *   - high_dev: dev share ≥ MAX_DEV_SHARE_PCT.
+ *   - low_volume_per_holder: holders > 0 AND volH1 / holders < $5.
+ *   - age_mismatch: |onChainAgeSec − (now − pairCreatedAtMs)/1000| > 300.
  */
-function renderAlert(alert) {
-  const name     = escapeMd(alert.name || alert.symbol || 'Unknown');
-  const sym      = escapeMd(alert.symbol || '');
-  const tokAddr  = `\`${alert.tokenAddress}\``;
-  const pairAddr = alert.pairAddress ? `\`${alert.pairAddress}\`` : '_(none)_';
+function computeFlags(p, thresholds) {
+  const flags = [];
+  const t = thresholds || {};
 
-  const liq    = fmtUsd(alert.liquidityUsd);
-  const age    = fmtAge(alert.ageMinutes);
-  const top5   = alert.top5HolderPct == null ? 'N/A' : fmtPct(alert.top5HolderPct);
-  const dev    = alert.devSharePct  == null ? 'N/A' : fmtPct(alert.devSharePct);
-  const tier   = alert.tier === 'alpha' ? '🟢 ALPHA' : '🔥 FIREHOSE';
+  if (p.top5HolderPct != null && t.maxTop5HolderPct != null &&
+      p.top5HolderPct >= t.maxTop5HolderPct) {
+    flags.push('high_top5');
+  }
+  if (p.devSharePct != null && t.maxDevSharePct != null &&
+      p.devSharePct >= t.maxDevSharePct) {
+    flags.push('high_dev');
+  }
+  if (p.holders != null && p.holders > 0 && Number.isFinite(p.volumeH1)) {
+    if (p.volumeH1 / p.holders < 5) flags.push('low_volume_per_holder');
+  }
+  if (Number.isFinite(p.ageSeconds) && Number.isFinite(p.dexPairCreatedAtMs)) {
+    const dexAgeSec = (Date.now() - p.dexPairCreatedAtMs) / 1000;
+    if (Math.abs(p.ageSeconds - dexAgeSec) > 300) flags.push('age_mismatch');
+  }
+  return flags;
+}
 
-  const flagsLine = (alert.flags && alert.flags.length)
-    ? `\n⚠️ *Flags:* ${alert.flags.map(escapeMd).join(', ')}`
+/**
+ * Render a fully-enriched alert payload to a Telegram HTML string.
+ *
+ * Expected payload fields (numbers may be null → shown as N/A):
+ *   tier ('firehose'|'alpha'), name, symbol, tokenAddress, pairAddress,
+ *   dexId, labels[], variant, ageSeconds, liquidityUsd, marketCap, fdv,
+ *   priceUsd, volumeH1, volumeH24, txnsH1Buys, txnsH1Sells, holders,
+ *   top5HolderPct, devSharePct, priceChangeH1, priceChangeH24, flags[],
+ *   links{ explorer, dexscreener }.
+ */
+function formatAlert(p) {
+  const isAlpha = p.tier === 'alpha';
+  const header  = isAlpha
+    ? '🟢 Ethereum — new token (ALPHA)'
+    : '🔥 Ethereum — new token (FIREHOSE)';
+
+  const name = escapeHtml(p.name || p.symbol || 'Unknown');
+  const sym  = escapeHtml(p.symbol || '');
+
+  // Pair venue label: prefer DexScreener dexId + labels (e.g. "uniswap v3"),
+  // fall back to the on-chain variant.
+  let venue = p.variant || '';
+  if (p.dexId) {
+    const lbl = Array.isArray(p.labels) && p.labels.length ? `-${p.labels.join('/')}` : '';
+    venue = `${p.dexId}${lbl}`;
+  }
+
+  const liq   = formatUsd(p.liquidityUsd);
+  const mc    = formatUsd(p.marketCap);
+  const fdv   = formatUsd(p.fdv);
+  const price = (p.priceUsd != null && Number.isFinite(p.priceUsd))
+    ? `$${trimPrice(p.priceUsd)}`
+    : 'N/A';
+  const volH1  = formatUsd(p.volumeH1);
+  const volH24 = formatUsd(p.volumeH24);
+
+  const buys  = Number.isFinite(p.txnsH1Buys)  ? p.txnsH1Buys  : 'N/A';
+  const sells = Number.isFinite(p.txnsH1Sells) ? p.txnsH1Sells : 'N/A';
+
+  const holders = Number.isFinite(p.holders) ? String(p.holders) : 'N/A';
+  const top5    = p.top5HolderPct == null ? 'N/A' : formatPct(p.top5HolderPct);
+  const dev     = p.devSharePct  == null ? 'N/A' : formatPct(p.devSharePct);
+
+  const chg1  = formatChange(p.priceChangeH1);
+  const chg24 = formatChange(p.priceChangeH24);
+
+  const flags = Array.isArray(p.flags) ? p.flags : [];
+  const flagsLine = flags.length
+    ? `\n⚠️ Flags: ${escapeHtml(flags.join(', '))}\n`
     : '';
 
+  const explorer = p.links && p.links.explorer
+    ? p.links.explorer
+    : `https://etherscan.io/token/${p.tokenAddress}`;
+  const dexUrl = p.links && p.links.dexscreener
+    ? p.links.dexscreener
+    : `https://dexscreener.com/ethereum/${p.pairAddress}`;
+
+  const passedLine = isAlpha ? '🟢 PASSED THRESHOLDS\n\n' : '';
+
   return (
-    `🟣 *Ethereum — new token* (${tier})\n\n` +
-    `🪙 *${name}* (${sym})\n` +
-    `🔑 Token: ${tokAddr}\n` +
-    `📊 Pair:  ${pairAddr}  [${escapeMd(alert.variant || '')}]\n\n` +
-    `🕐 Age: *${age}*\n` +
-    `💧 Liq: *${liq}*\n` +
-    `👥 Top5: *${top5}*   👤 Dev: *${dev}*` +
+    `${passedLine}${header}\n\n` +
+    `📛 ${name} (${sym})\n` +
+    `🔑 Token: <code>${escapeHtml(p.tokenAddress)}</code>\n` +
+    `🧱 Pair: <code>${escapeHtml(p.pairAddress)}</code>  •  ${escapeHtml(venue)}\n\n` +
+    `⏱ Age: ${formatAge(p.ageSeconds)}\n` +
+    `💧 Liq: ${liq}\n` +
+    `📈 MC: ${mc}  •  FDV: ${fdv}\n` +
+    `💲 Price: ${price}\n` +
+    `📊 Vol 1h: ${volH1}  •  24h: ${volH24}\n` +
+    `🔁 Txns 1h: ${buys} buys / ${sells} sells\n` +
+    `👥 Holders: ${holders}  •  Top5: ${top5}  •  Dev: ${dev}\n` +
+    `📉 Change: 1h ${chg1}  •  24h ${chg24}\n` +
     flagsLine +
-    `\n\n🔗 [Etherscan](${alert.links.explorer}) · ` +
-    `[Dexscreener](${alert.links.dexscreener})`
+    `\n🔗 <a href="${explorer}">Etherscan</a> • <a href="${dexUrl}">Dexscreener</a>`
   );
+}
+
+/** Trim a small price for display without scientific notation noise. */
+function trimPrice(v) {
+  if (v >= 1) return v.toFixed(4);
+  if (v >= 0.0001) return v.toFixed(6);
+  // Very small: use up to 12 significant digits, strip trailing zeros.
+  return Number(v.toPrecision(4)).toFixed(12).replace(/0+$/, '').replace(/\.$/, '');
 }
 
 // ─── Send ────────────────────────────────────────────────────────────────────
@@ -110,7 +224,7 @@ async function postMessage(botToken, chatId, text, opts = {}) {
   const body = {
     chat_id: chatId,
     text,
-    parse_mode: opts.parseMode ?? 'Markdown',
+    parse_mode: opts.parseMode ?? 'HTML',
     disable_web_page_preview: opts.disablePreview ?? true,
   };
 
@@ -128,9 +242,9 @@ async function postMessage(botToken, chatId, text, opts = {}) {
 
     if (!res.ok || !data.ok) {
       const desc = data.description || `HTTP ${res.status}`;
-      // Markdown parse failure → retry as plain text so the alert still lands.
+      // Parse failure → retry as plain text so the alert still lands.
       if (/can't parse entities/i.test(desc) && body.parse_mode) {
-        log.warn('Markdown parse failed; retrying as plain text', { desc });
+        log.warn('HTML parse failed; retrying as plain text', { desc });
         const retryBody = { ...body };
         delete retryBody.parse_mode;
         const r2 = await fetch(url, {
@@ -154,8 +268,7 @@ async function postMessage(botToken, chatId, text, opts = {}) {
 }
 
 /**
- * Send a plain-text message (no schema). Useful for boot pings, firehose
- * lines and heartbeats.
+ * Send a plain-text message. Useful for boot pings + heartbeats.
  */
 async function sendText(chatId, text, opts = {}) {
   const botToken = opts.botToken || process.env.TELEGRAM_BOT_TOKEN;
@@ -172,7 +285,7 @@ async function sendText(chatId, text, opts = {}) {
   const job = q.chain.then(async () => {
     const elapsed = Date.now() - q.lastSentAt;
     if (elapsed < throttleMs) await sleep(throttleMs - elapsed);
-    const r = await postMessage(botToken, chatId, text, opts);
+    const r = await postMessage(botToken, chatId, text, { parseMode: undefined });
     q.lastSentAt = Date.now();
     if (!r.ok) log.error('text send failed', { chatId, error: r.error });
     return r;
@@ -182,7 +295,8 @@ async function sendText(chatId, text, opts = {}) {
 }
 
 /**
- * Send a rendered ETH alert object to a Telegram chat (throttled FIFO).
+ * Send a rendered ETH alert payload to a Telegram chat (throttled FIFO).
+ * `alert` is the full enriched payload (see formatAlert).
  */
 async function sendAlert(chatId, alert, opts = {}) {
   const botToken = opts.botToken || process.env.TELEGRAM_BOT_TOKEN;
@@ -197,7 +311,7 @@ async function sendAlert(chatId, alert, opts = {}) {
     return { ok: false, error: 'missing_chat_id' };
   }
 
-  const text = renderAlert(alert);
+  const text = formatAlert(alert);
 
   if (DRY_RUN) {
     log.warn('DRY_RUN — alert not sent', {
@@ -226,8 +340,9 @@ async function sendAlert(chatId, alert, opts = {}) {
 module.exports = {
   sendText,
   sendAlert,
-  renderAlert,
-  _escapeMd: escapeMd,
-  _fmtUsd: fmtUsd,
-  _fmtAge: fmtAge,
+  formatAlert,
+  computeFlags,
+  formatUsd,
+  formatAge,
+  _escapeHtml: escapeHtml,
 };

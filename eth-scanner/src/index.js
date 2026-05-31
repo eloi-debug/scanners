@@ -26,14 +26,14 @@ const config               = require('./config');
 const { Storage }          = require('./storage');
 const { Heartbeat }        = require('./heartbeat');
 const { EthListener }      = require('./listener');
-const { LiquidityWatcher } = require('./liquidityWatcher');
 const { Pipeline }         = require('./pipeline');
+const { EtherscanClient }  = require('./lib/etherscan');
 const { sendText }         = require('./lib/telegram');
 const { createLogger }     = require('./lib/logger');
 
 const log = createLogger('eth-scanner');
 
-let storage, heartbeat, listener, pipeline, watcher;
+let storage, heartbeat, listener, pipeline, etherscan;
 let shuttingDown = false;
 let keepAlive    = null;
 
@@ -52,15 +52,17 @@ async function main() {
   });
   storage.load();
 
-  // 2. Liquidity watcher (borderline pairs)
-  watcher = new LiquidityWatcher({ url: config.rpcUrl, chain: config.chain });
-  watcher.start();
+  // 2. Etherscan client (holders count, cached 5 min/token, self-throttled).
+  etherscan = new EtherscanClient({
+    apiKey       : config.etherscanApiKey,
+    cacheMs      : config.etherscan.holderCacheMs,
+    minIntervalMs: config.etherscan.minIntervalMs,
+  });
 
-  // 3. Pipeline (detect → firehose → enrich → threshold → alpha)
-  pipeline = new Pipeline({ config, storage, watcher });
+  // 3. Pipeline (detect → on-chain enrich → DexScreener[+retry queue] →
+  //    Etherscan holders → firehose → threshold → alpha).
+  pipeline = new Pipeline({ config, storage, etherscan });
   pipeline.start();
-  watcher.on('ready',   (payload)  => pipeline.onLiquidityReady(payload));
-  watcher.on('expired', ({ pool }) => log.info('watch expired (no liquidity)', { pool }));
 
   // 4. Listener — polling, chunked eth_getLogs (≤MAX_BLOCK_RANGE blocks)
   listener = new EthListener({
@@ -82,7 +84,7 @@ async function main() {
   heartbeat = new Heartbeat({
     filePath: config.paths.heartbeat,
     chain   : config.chain,
-    listener, pipeline, watcher,
+    listener, pipeline, etherscan,
   });
   heartbeat.start();
 
@@ -116,7 +118,6 @@ async function shutdown(signal) {
   log.info('shutting down', { signal });
   if (keepAlive) { clearInterval(keepAlive); keepAlive = null; }
   try { if (listener)  listener.stop(); }  catch (err) { log.warn('listener stop',  { error: err.message }); }
-  try { if (watcher)   watcher.stop(); }   catch (err) { log.warn('watcher stop',   { error: err.message }); }
   try { if (pipeline)  pipeline.stop(); }  catch (err) { log.warn('pipeline stop',  { error: err.message }); }
   try { if (heartbeat) heartbeat.stop(); } catch (err) { log.warn('heartbeat stop', { error: err.message }); }
   try { if (storage)   storage.stop(); }   catch (err) { log.warn('storage stop',   { error: err.message }); }

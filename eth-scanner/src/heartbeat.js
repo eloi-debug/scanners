@@ -18,14 +18,14 @@ const { createLogger } = require('./lib/logger');
 const log = createLogger('heartbeat');
 
 class Heartbeat {
-  constructor({ filePath, chain = 'ethereum', intervalMs = 30_000, summaryIntervalMs = 5 * 60_000, listener = null, pipeline = null, watcher = null }) {
+  constructor({ filePath, chain = 'ethereum', intervalMs = 30_000, summaryIntervalMs = 5 * 60_000, listener = null, pipeline = null, etherscan = null }) {
     this.filePath          = filePath;
     this.chain             = chain;
     this.intervalMs        = intervalMs;
     this.summaryIntervalMs = summaryIntervalMs;
     this.listener          = listener;
     this.pipeline          = pipeline;
-    this.watcher           = watcher;
+    this.etherscan         = etherscan;
     this.timer             = null;
     this.summaryTimer      = null;
   }
@@ -62,19 +62,26 @@ class Heartbeat {
 
   _summary() {
     const ls = this.listener ? this.listener.stats() : { blocksScanned: 0, pairsDetected: 0 };
-    const ps = this.pipeline ? this.pipeline.stats() : { enriched: 0, alerts: 0, firehose: 0 };
-    const ws = this.watcher  ? this.watcher.stats()  : { watching: 0 };
+    const ps = this.pipeline ? this.pipeline.stats() : { enriched: 0, alerts: 0, firehose: 0, dexQueue: { queueDepth: 0, totalSuccess: 0, totalDropped: 0 } };
+    const es = this.etherscan ? this.etherscan.stats() : { cacheHits: 0, callsTotal: 0 };
+    const dq = ps.dexQueue || { queueDepth: 0, totalSuccess: 0, totalDropped: 0 };
     const mem = process.memoryUsage();
     log.info(
-      `scanned ${ls.blocksScanned} blocks, ${ls.pairsDetected} pairs detected, ${ps.enriched} enriched, ${ps.alerts} alerts`,
+      `scanned ${ls.blocksScanned} blocks, ${ls.pairsDetected} pairs detected, ${ps.enriched} enriched, ${ps.firehose} firehose, ${ps.alerts} alerts | ` +
+      `dex_queue_depth=${dq.queueDepth} dex_success_total=${dq.totalSuccess} dex_dropped_total=${dq.totalDropped} ` +
+      `etherscan_cache_hits=${es.cacheHits} etherscan_calls_total=${es.callsTotal}`,
       {
-        blocksScanned : ls.blocksScanned,
-        pairsDetected : ls.pairsDetected,
-        enriched      : ps.enriched,
-        firehose      : ps.firehose,
-        alerts        : ps.alerts,
-        watching      : ws.watching,
-        rssMb         : Math.round((mem.rss / 1024 / 1024) * 10) / 10,
+        blocksScanned        : ls.blocksScanned,
+        pairsDetected        : ls.pairsDetected,
+        enriched             : ps.enriched,
+        firehose             : ps.firehose,
+        alerts               : ps.alerts,
+        dex_queue_depth      : dq.queueDepth,
+        dex_success_total    : dq.totalSuccess,
+        dex_dropped_total    : dq.totalDropped,
+        etherscan_cache_hits : es.cacheHits,
+        etherscan_calls_total: es.callsTotal,
+        rssMb                : Math.round((mem.rss / 1024 / 1024) * 10) / 10,
       },
     );
   }

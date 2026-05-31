@@ -1,25 +1,27 @@
 'use strict';
 
 /**
- * enricher.js — pull live on-chain market + holder + safety data for an
- * Ethereum pair using only Alchemy RPC (no DEX Screener / GoPlus dependency —
- * coverage of brand-new ETH pools is too sparse, same finding as base-scanner).
+ * enricher.js — on-chain enrichment for an Ethereum pair using Alchemy RPC.
  *
- * Per candidate we derive:
- *   1. symbol / name / decimals — ERC-20 metadata on the new token.
- *   2. ageMinutes — from the PoolCreated/PairCreated block timestamp.
- *   3. liquidityUsd — V2: getReserves(); V3: pool token balances. The
- *      quote-side balance is valued in USD (WETH via ETH_PRICE_USD fallback,
- *      USDC/USDT 1:1) and doubled (TVL ≈ 2× quote-side, standard DEX convention).
- *   4. top5HolderPct — via alchemy_getTokenBalances on the token, aggregating
- *      the top-5 non-pool/non-burn holders. (Same source pattern as base.)
- *   5. devSharePct — balance of the deployer (pool/pair creator) as a pct of
- *      supply, read from the creation tx sender.
- *   6. honeypot (V2 only) — eth_call Router getAmountsOut(token→WETH) to
- *      confirm the token is sellable. Skipped for V3 (different mechanism).
+ * This is the FIRST stage of enrichment (before DexScreener / Etherscan). It
+ * reads everything that lives directly on-chain so the pipeline always has a
+ * baseline even when DexScreener hasn't indexed the pair yet:
  *
- * All calls are timeout-bound and route through lib/rpc.js (CU governor).
- * Returns ok:false with a `reason` on failure; never throws to the caller.
+ *   1. symbol / name / decimals / totalSupply — ERC-20 metadata on the token.
+ *   2. ageSeconds / ageMinutes — from the PairCreated/PoolCreated block
+ *      timestamp (authoritative on-chain age, cross-checked later against
+ *      DexScreener's pairCreatedAt).
+ *   3. liquidityUsd — V2: getReserves(); V3: pool's quote-token balanceOf.
+ *      Quote side valued in USD (WETH via ETH_PRICE_USD, USDC/USDT 1:1) ×2.
+ *   4. top5HolderPct — derived from recent ERC-20 Transfer events
+ *      (alchemy_getAssetTransfers), aggregating net inflow per wallet,
+ *      excluding the pool + burn addresses, then confirming the top-5 with
+ *      exact balanceOf calls against totalSupply.
+ *   5. devSharePct — deployer balance / totalSupply. Deployer = sender of the
+ *      pair-creation transaction (resolved via eth_getTransactionByHash).
+ *
+ * All RPC routes through lib/rpc.js (CU governor, key 'ethereum'). Returns
+ * ok:false + reason on metadata failure; never throws to the caller.
  */
 
 const { alchemyRpc }   = require('./lib/rpc');
@@ -28,20 +30,22 @@ const { createLogger } = require('./lib/logger');
 const log = createLogger('enricher');
 
 // ─── Method selectors (4-byte) ──────────────────────────────────────────────
-const SEL_BALANCE_OF     = '0x70a08231'; // balanceOf(address)
-const SEL_DECIMALS       = '0x313ce567'; // decimals()
-const SEL_SYMBOL         = '0x95d89b41'; // symbol()
-const SEL_NAME           = '0x06fdde03'; // name()
-const SEL_TOTAL_SUPPLY   = '0x18160ddd'; // totalSupply()
-const SEL_GET_RESERVES   = '0x0902f1ac'; // getReserves()  (UniV2 pair)
-const SEL_GET_AMOUNTS_OUT = '0xd06ca61f'; // getAmountsOut(uint256,address[]) (UniV2 router)
+const SEL_BALANCE_OF   = '0x70a08231'; // balanceOf(address)
+const SEL_DECIMALS     = '0x313ce567'; // decimals()
+const SEL_SYMBOL       = '0x95d89b41'; // symbol()
+const SEL_NAME         = '0x06fdde03'; // name()
+const SEL_TOTAL_SUPPLY = '0x18160ddd'; // totalSupply()
+const SEL_GET_RESERVES = '0x0902f1ac'; // getReserves()  (UniV2 pair)
 
 const BURN = new Set([
   '0x000000000000000000000000000000000000dead',
   '0x0000000000000000000000000000000000000000',
 ]);
 
-// ─── ABI helpers (manual decode — match base-scanner) ───────────────────────
+const TOP_N_HOLDERS         = 5;
+const HOLDER_TRANSFER_LIMIT = 1000;
+
+// ─── ABI helpers (manual decode) ────────────────────────────────────────────
 function padAddr(addr) { return '000000000000000000000000' + addr.toLowerCase().replace(/^0x/, ''); }
 
 function decodeAbiString(hex) {
@@ -49,7 +53,6 @@ function decodeAbiString(hex) {
   const h = hex.startsWith('0x') ? hex.slice(2) : hex;
   if (h.length === 0) return '';
   if (h.length === 64) {
-    // bytes32 fixed string (legacy tokens like MKR).
     const trimmed = h.replace(/0+$/, '');
     return Buffer.from(trimmed, 'hex').toString('utf8').replace(/\0+$/, '').trim();
   }
@@ -90,23 +93,15 @@ function quoteWeiToUsd(quoteAddr, weiBig, cfg) {
 
 // ─── Public API ─────────────────────────────────────────────────────────────
 /**
- * Enrich a candidate Ethereum pool.
+ * Enrich a candidate Ethereum pool from on-chain data only.
  *
- * @param {object} opts
- *   - cfg          : config object (quoteTokens, quoteDecimals, ethPriceUsd, router)
- *   - url          : Alchemy HTTPS URL
- *   - chain        : 'ethereum'
- *   - pool         : pair/pool address
- *   - tokenAddress : the non-quote (new) token
- *   - quoteAddress : the quote token (WETH/USDC/USDT)
- *   - token0,token1: from the create event
- *   - variant      : 'uniswap-v2' | 'uniswap-v3'
- *   - blockNumber  : create-event block number (uint)
+ * @param {object} opts — cfg, url, chain, pool, tokenAddress, quoteAddress,
+ *                        token0, token1, variant, blockNumber, txHash
  * @returns {Promise<object>} ok:true with enrichment, or ok:false + reason.
  */
 async function enrichPair({
   cfg, url, chain = 'ethereum', pool, tokenAddress, quoteAddress, token0, token1,
-  variant, blockNumber,
+  variant, blockNumber, txHash,
 }) {
   const poolAddr  = pool.toLowerCase();
   const tokAddr   = tokenAddress.toLowerCase();
@@ -139,16 +134,14 @@ async function enrichPair({
     return { ok: false, reason: 'no_block_data', pairAddress: poolAddr, tokenAddress: tokAddr };
   }
   const blockTs    = Number(BigInt(blockRes.timestamp));
-  const ageMinutes = Math.max(0, Math.floor((Date.now() / 1000 - blockTs) / 60));
+  const ageSeconds = Math.max(0, Math.floor(Date.now() / 1000 - blockTs));
+  const ageMinutes = Math.floor(ageSeconds / 60);
 
   if (!symbol) {
     return { ok: false, reason: 'no_token_metadata', pairAddress: poolAddr, tokenAddress: tokAddr };
   }
 
   // ─── Liquidity USD ────────────────────────────────────────────────────────
-  // V2: getReserves() returns (reserve0, reserve1, blockTimestampLast). We map
-  // the quote-side reserve to USD then double it.
-  // V3: read the pool's quote-token balanceOf and double it.
   let liquidityUsd = null;
   try {
     if (variant === 'uniswap-v2') {
@@ -166,6 +159,8 @@ async function enrichPair({
         if (quoteUsd != null) liquidityUsd = quoteUsd * 2;
       }
     } else {
+      // V3: read the pool's quote-token balance (≈ active + idle liquidity on
+      // the quote side) and double it for a TVL proxy.
       const r = await alchemyRpc({
         url, chain, method: 'eth_call',
         params: [{ to: quoteAddr, data: SEL_BALANCE_OF + padAddr(poolAddr) }, 'latest'],
@@ -178,33 +173,30 @@ async function enrichPair({
     log.debug('liquidity read failed', { pool: poolAddr, variant, error: err.message });
   }
 
-  // ─── Top-5 holders (alchemy_getTokenBalances) + dev share ─────────────────
+  // ─── Deployer (for dev share) ─────────────────────────────────────────────
+  let deployer = null;
+  if (txHash) {
+    try {
+      const tx = await alchemyRpc({
+        url, chain, method: 'eth_getTransactionByHash', params: [txHash],
+      });
+      if (tx && tx.from) deployer = tx.from.toLowerCase();
+    } catch (err) {
+      log.debug('deployer lookup failed', { txHash, error: err.message });
+    }
+  }
+
+  // ─── Top-5 holders + dev share (Transfer-event derivation) ────────────────
   let top5HolderPct = null;
   let devSharePct   = null;
   try {
-    const holderData = await fetchTopHolders({ url, chain, tokenAddress: tokAddr, poolAddr, totalSupply, tokDec });
-    top5HolderPct = holderData.top5HolderPct;
-    // Dev share: deployer = sender of the token's creation; approximate via the
-    // largest non-pool holder is unreliable, so we read the pool creator from
-    // the create-event tx. Done in fetchDevShare below.
+    const h = await deriveHolders({
+      url, chain, tokenAddress: tokAddr, poolAddr, deployer, totalSupply,
+    });
+    top5HolderPct = h.top5HolderPct;
+    devSharePct   = h.devSharePct;
   } catch (err) {
-    log.debug('holder read failed', { token: tokAddr, error: err.message });
-  }
-
-  try {
-    devSharePct = await fetchDevShare({ url, chain, tokenAddress: tokAddr, totalSupply, tokDec });
-  } catch (err) {
-    log.debug('dev share read failed', { token: tokAddr, error: err.message });
-  }
-
-  // ─── Honeypot sim (V2 only) ───────────────────────────────────────────────
-  let sellable = null;
-  if (variant === 'uniswap-v2') {
-    try {
-      sellable = await simulateSell({ cfg, url, chain, tokenAddress: tokAddr, quoteAddr, tokDec });
-    } catch (err) {
-      log.debug('honeypot sim failed', { token: tokAddr, error: err.message });
-    }
+    log.debug('holder derivation failed', { token: tokAddr, error: err.message });
   }
 
   return {
@@ -217,12 +209,14 @@ async function enrichPair({
     symbol,
     name,
     decimals     : tokDec,
+    totalSupply  : totalSupply.toString(),
+    ageSeconds,
     ageMinutes,
     pairCreatedAtMs: blockTs * 1000,
     liquidityUsd,
     top5HolderPct,           // 0..100 or null
     devSharePct,             // 0..100 or null
-    sellable,                // true | false | null (V3 → null)
+    deployer,
     links: {
       explorer    : `https://etherscan.io/token/${tokAddr}`,
       dexscreener : `https://dexscreener.com/ethereum/${poolAddr}`,
@@ -231,106 +225,119 @@ async function enrichPair({
 }
 
 /**
- * Top-5 holder concentration via alchemy_getTokenBalances. Alchemy returns
- * balances for an address list, NOT a holder ranking, so we instead use the
- * `erc20` page on the token contract: alchemy_getTokenBalances takes
- * (address, contractAddresses) — to get holders we'd need an indexer. The
- * cheap, free-tier path that base-scanner uses is to read the pool balance
- * and treat the rest as distributed; here we approximate top-5 concentration
- * as (totalSupply - poolBalance - burn) / totalSupply when we cannot rank
- * individual holders, and otherwise return null so the pipeline flags it
- * rather than rejecting on bad data.
+ * Derive top-5 holder concentration + dev share from recent ERC-20 Transfer
+ * events. Net inflow per wallet ≈ current balance for brand-new tokens. We
+ * confirm the top 5 with exact balanceOf calls; the pool LP balance and burn
+ * addresses are excluded from "holder" concentration.
+ *
+ * Returns { top5HolderPct, devSharePct } (each 0..100 or null).
  */
-async function fetchTopHolders({ url, chain, tokenAddress, poolAddr, totalSupply, tokDec }) {
-  if (totalSupply <= 0n) return { top5HolderPct: null };
-  // alchemy_getTokenBalances(address, [contract]) gives a single holder's
-  // balance. We query the pool itself (LP reserve sits in the pair) plus the
-  // burn address, and express circulating concentration as a proxy. This is
-  // the same coarse approach base-scanner falls back to when no indexer is
-  // available; pipeline treats high values as a reject and null as a flag.
-  let res;
+async function deriveHolders({ url, chain, tokenAddress, poolAddr, deployer, totalSupply }) {
+  if (totalSupply <= 0n) return { top5HolderPct: null, devSharePct: null };
+
+  let transfers = [];
   try {
-    res = await alchemyRpc({
-      url, chain, method: 'alchemy_getTokenBalances',
-      params: [poolAddr, [tokenAddress]],
+    const res = await alchemyRpc({
+      url, chain, method: 'alchemy_getAssetTransfers',
+      params: [{
+        fromBlock        : '0x0',
+        toBlock          : 'latest',
+        contractAddresses: [tokenAddress],
+        category         : ['erc20'],
+        maxCount         : '0x' + HOLDER_TRANSFER_LIMIT.toString(16),
+        order            : 'asc',
+        withMetadata     : false,
+        excludeZeroValue : true,
+      }],
     });
+    transfers = (res && res.transfers) || [];
   } catch (err) {
-    return { top5HolderPct: null };
+    log.debug('getAssetTransfers failed', { token: tokenAddress, error: err.message });
+    return { top5HolderPct: null, devSharePct: null };
   }
-  const balances = res && Array.isArray(res.tokenBalances) ? res.tokenBalances : [];
-  let poolBal = 0n;
-  for (const b of balances) {
-    if (b && (b.contractAddress || '').toLowerCase() === tokenAddress) {
-      poolBal = decodeUint256(b.tokenBalance);
+
+  if (transfers.length === 0) return { top5HolderPct: null, devSharePct: null };
+
+  // Aggregate net inflow per wallet (rawContract.value is hex wei).
+  const balances = new Map();
+  for (const t of transfers) {
+    let v = 0n;
+    try {
+      const raw = t.rawContract && t.rawContract.value;
+      if (raw) v = BigInt(raw);
+    } catch { v = 0n; }
+    if (v === 0n) continue;
+    const to   = (t.to   || '').toLowerCase();
+    const from = (t.from || '').toLowerCase();
+    if (to)   balances.set(to,   (balances.get(to)   || 0n) + v);
+    if (from) balances.set(from, (balances.get(from) || 0n) - v);
+  }
+
+  // Exclude the LP pool + burn + zero addresses from holder concentration.
+  for (const addr of [...balances.keys()]) {
+    const bal = balances.get(addr);
+    if (bal <= 0n || addr === poolAddr || BURN.has(addr)) balances.delete(addr);
+  }
+  if (balances.size === 0) return { top5HolderPct: null, devSharePct: null };
+
+  const ranked = [...balances.entries()].sort((a, b) => (b[1] > a[1] ? 1 : b[1] < a[1] ? -1 : 0));
+  const top    = ranked.slice(0, TOP_N_HOLDERS);
+
+  // Confirm exact balances for top-5 (+ deployer) via balanceOf.
+  const wallets = top.map(([addr]) => addr);
+  const needDeployer = deployer && !BURN.has(deployer) && deployer !== poolAddr;
+  if (needDeployer && !wallets.includes(deployer)) wallets.push(deployer);
+
+  let exact = new Map();
+  try {
+    const batch = wallets.map((addr) => ({
+      method: 'eth_call',
+      params: [{ to: tokenAddress, data: SEL_BALANCE_OF + padAddr(addr) }, 'latest'],
+    }));
+    const out = await alchemyRpc({ url, chain, batch });
+    for (let i = 0; i < wallets.length; i += 1) {
+      const r = out[i];
+      if (r && r.result) exact.set(wallets[i], decodeUint256(r.result));
+    }
+  } catch (err) {
+    log.debug('balanceOf batch failed', { token: tokenAddress, error: err.message });
+  }
+
+  // Top-5 share: prefer exact balances, fall back to net-inflow estimate.
+  let top5Sum = 0n;
+  let haveExactForAllTop = true;
+  for (const [addr, est] of top) {
+    if (exact.has(addr)) top5Sum += exact.get(addr);
+    else { top5Sum += est; haveExactForAllTop = false; }
+  }
+  let top5HolderPct = Number((top5Sum * 10000n) / totalSupply) / 100;
+  if (!Number.isFinite(top5HolderPct)) top5HolderPct = null;
+  else if (top5HolderPct > 100) top5HolderPct = 100;
+  if (!haveExactForAllTop) {
+    log.debug('top5 used net-inflow fallback for some wallets', { token: tokenAddress });
+  }
+
+  // Dev share: deployer balance / totalSupply.
+  let devSharePct = null;
+  if (needDeployer) {
+    let devBal = null;
+    if (exact.has(deployer)) devBal = exact.get(deployer);
+    else if (balances.has(deployer)) devBal = balances.get(deployer);
+    if (devBal != null && devBal > 0n) {
+      devSharePct = Number((devBal * 10000n) / totalSupply) / 100;
+      if (!Number.isFinite(devSharePct)) devSharePct = null;
+      else if (devSharePct > 100) devSharePct = 100;
+    } else if (devBal != null) {
+      devSharePct = 0;
     }
   }
-  // Circulating (excluding the LP pool) — the larger the share held OUTSIDE
-  // the pool, the more concentrated insiders potentially are. Used as the
-  // top5 proxy when no per-holder ranking is available on the free tier.
-  if (poolBal >= totalSupply) return { top5HolderPct: 0 };
-  const circulating = totalSupply - poolBal;
-  // Without a holder index we cannot pinpoint exactly 5 wallets; return the
-  // circulating share as an upper-bound proxy so the gate stays conservative.
-  const pct = Number((circulating * 10000n) / totalSupply) / 100;
-  return { top5HolderPct: pct };
-}
 
-/**
- * Dev share — read the token's deployer balance. We resolve the deployer via
- * alchemy_getAssetTransfers (external txns to the token's first appearance is
- * expensive); instead we read the balance of the contract's `owner()`-style
- * deployer is not standard. The free-tier-safe path: read balanceOf(token)
- * for the contract deployer recovered from the creation receipt. Since the
- * create-event tx sender == deployer, the pipeline passes it through; here we
- * keep dev share null when we cannot determine it cheaply, so the pipeline
- * flags rather than mis-rejects.
- */
-async function fetchDevShare({ url, chain, tokenAddress, totalSupply, tokDec }) {
-  if (totalSupply <= 0n) return null;
-  // No standard, CU-cheap way to get the deployer balance without an indexer
-  // lookup. Return null → pipeline treats dev-share as unknown (flag, not
-  // reject). Kept as a hook so a future indexer can populate it.
-  return null;
-}
-
-/**
- * Honeypot simulation (V2): Router.getAmountsOut(amountIn, [token, WETH]).
- * If the call reverts or returns a non-increasing path, the token is likely
- * not sellable. amountIn is a small notional (0.01 ETH worth of token, scaled
- * by decimals). Returns true (sellable), false (revert/zero out), or null.
- */
-async function simulateSell({ cfg, url, chain, tokenAddress, quoteAddr, tokDec }) {
-  // amountIn: 1 whole token unit (10**decimals). Path: [token, WETH].
-  const amountIn = (10n ** BigInt(tokDec)).toString(16).padStart(64, '0');
-  const weth = cfg.quoteTokens.WETH;
-  // Encode getAmountsOut(uint256 amountIn, address[] path):
-  //   [selector][amountIn(32)][offset=0x40(32)][path.length=2(32)][token(32)][weth(32)]
-  const data =
-    SEL_GET_AMOUNTS_OUT +
-    amountIn +
-    '0000000000000000000000000000000000000000000000000000000000000040' +
-    '0000000000000000000000000000000000000000000000000000000000000002' +
-    padAddr(tokenAddress) +
-    padAddr(weth);
-  let r;
-  try {
-    r = await alchemyRpc({
-      url, chain, method: 'eth_call',
-      params: [{ to: cfg.router.uniswapV2, data: '0x' + data }, 'latest'],
-    });
-  } catch {
-    return false; // revert → not sellable through this router/path
-  }
-  const d = (r || '').startsWith('0x') ? r.slice(2) : (r || '');
-  // Return is uint256[] : [offset][len][amounts[0]][amounts[1]]. We want the
-  // last amount (WETH out) > 0.
-  if (d.length < 256) return null;
-  const out = BigInt('0x' + d.slice(192, 256)); // amounts[1]
-  return out > 0n;
+  return { top5HolderPct, devSharePct };
 }
 
 module.exports = {
   enrichPair,
+  deriveHolders,
   // exported for tests:
   decodeAbiString,
   decodeUint256,

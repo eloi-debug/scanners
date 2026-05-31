@@ -52,7 +52,8 @@ function boolEnv(name, def) {
 // ─── Config ─────────────────────────────────────────────────────────────────
 const ROOT = path.resolve(__dirname, '..');
 
-const alchemyApiKey = requireEnv('ETH_ALCHEMY_API_KEY');
+const alchemyApiKey  = requireEnv('ETH_ALCHEMY_API_KEY');
+const etherscanApiKey = requireEnv('ETHERSCAN_API_KEY');
 
 const config = Object.freeze({
   // Identity
@@ -62,6 +63,7 @@ const config = Object.freeze({
   // Secrets
   telegramBotToken     : requireEnv('TELEGRAM_BOT_TOKEN'),
   alchemyApiKey,
+  etherscanApiKey,
   alphaChatId          : requireEnv('ETH_ALPHA_CHAT_ID'),
   firehoseChatId       : requireEnv('ETH_FIREHOSE_CHAT_ID'),
   highConvictionChatId : process.env.HIGH_CONVICTION_CHAT_ID || '',
@@ -93,6 +95,20 @@ const config = Object.freeze({
 
   // ETH price fallback for WETH-quoted liquidity valuation (USDC/USDT = 1:1).
   ethPriceUsd : floatEnv('ETH_PRICE_USD', 3000),
+
+  // DexScreener enrichment + retry queue.
+  dexscreener: Object.freeze({
+    retryIntervalMs : intEnv('DEXSCREENER_RETRY_INTERVAL_MS', 30_000),
+    maxAttempts     : intEnv('DEXSCREENER_MAX_ATTEMPTS',          10),
+    queueMaxSize    : intEnv('DEXSCREENER_QUEUE_MAX_SIZE',       500),
+    tickIntervalMs  : intEnv('DEXSCREENER_TICK_INTERVAL_MS',    5000),
+  }),
+
+  // Etherscan holders-count enrichment.
+  etherscan: Object.freeze({
+    holderCacheMs  : intEnv('ETHERSCAN_HOLDER_CACHE_MS', 300_000),
+    minIntervalMs  : intEnv('ETHERSCAN_MIN_INTERVAL_MS',     500),
+  }),
 
   // Cooldown for the seen-dedupe prune (hours).
   cooldownHours : intEnv('COOLDOWN_HOURS', 24),

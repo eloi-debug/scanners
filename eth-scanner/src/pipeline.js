@@ -1,40 +1,62 @@
 'use strict';
 
 /**
- * pipeline.js — Ethereum candidate lifecycle (dual-channel).
+ * pipeline.js — Ethereum candidate lifecycle (enrich-then-fire, dual-channel).
  *
- * Flow:
- *   1. Listener emits `pool` → prepareForWatch():
- *        - quote-token allow-list (exactly ONE side WETH/USDC/USDT)
- *        - dedupe via storage.hasSeen()
- *        - FIREHOSE alert fires immediately on every fresh detection.
- *   2. _evaluate(): on-chain enrich (reserves/slot0, age, holders, honeypot).
- *   3. Threshold gates (brief, exact):
- *        - liquidityUsd ≥ MIN_LIQUIDITY_USD (8000)
- *        - ageMinutes  ≤ MAX_TOKEN_AGE_MINUTES (60)
- *        - top5HolderPct ≤ MAX_TOP5_HOLDER_PCT (40)   [flag if unknown]
- *        - devSharePct  ≤ MAX_DEV_SHARE_PCT (10)      [flag if unknown]
- *        - honeypot (V2): must be sellable                [flag if unknown]
- *   4. Pass all → ALPHA alert (high conviction).
- *   5. Borderline (detected but liquidity below floor) → liquidityWatcher,
- *      which re-emits `ready` when liquidity arrives → re-evaluate.
+ * NEW FLOW (rev: fix firehose firing before enrichment)
+ * ─────────────────────────────────────────────────────
+ *   listener detects pair
+ *      ↓ quote-token allow-list + dedupe
+ *   on-chain enricher (reserves/slot0, age, top5, dev share, totalSupply,
+ *                      decimals, symbol/name)
+ *      ↓
+ *   DexScreener fetch ── miss/empty? ──→ retry queue (30s × 10 = 5 min)
+ *      ↓ hit                                └── still empty after 5 min? drop silently
+ *      ↓
+ *   Etherscan holders count (cached 5 min/token)
+ *      ↓
+ *   build full alert payload
+ *      ↓
+ *   FIREHOSE alert (ALWAYS, with full data)
+ *      ↓
+ *   threshold check (liq ≥ MIN_LIQUIDITY_USD AND age ≤ MAX_TOKEN_AGE_MINUTES
+ *                    AND top5 < MAX_TOP5_HOLDER_PCT)
+ *      ↓ pass
+ *   ALPHA alert
  *
- * Firehose ALWAYS fires on detection; alpha fires ONLY after enrichment passes
- * every threshold. Dual-channel pattern mirrors base-scanner.
+ * Mirrors base-scanner: the firehose fires AFTER enrichment, so every alert
+ * carries full liquidity / volume / MC / price / holders / top5 / dev / age /
+ * txn data — no more `Liq: N/A` or `unenriched` flag spam.
+ *
+ * The DexScreener retry queue (src/dexscreenerQueue.js) handles pairs that
+ * aren't indexed yet: the enrichment continuation is re-driven via onDexHit()
+ * once the pair appears. After max attempts the pair is dropped silently.
  */
 
-const { createLogger } = require('./lib/logger');
-const { sendAlert }    = require('./lib/telegram');
-const { enrichPair }   = require('./enricher');
+const { createLogger }     = require('./lib/logger');
+const { sendAlert, computeFlags } = require('./lib/telegram');
+const { enrichPair }       = require('./enricher');
+const { fetchPair }        = require('./lib/dexscreener');
+const { DexscreenerQueue } = require('./dexscreenerQueue');
 
 class Pipeline {
-  constructor({ config, storage, watcher }) {
-    this.config  = config;
-    this.storage = storage;
-    this.watcher = watcher;
-    this.log     = createLogger('pipeline');
+  constructor({ config, storage, etherscan }) {
+    this.config    = config;
+    this.storage   = storage;
+    this.etherscan = etherscan;
+    this.log       = createLogger('pipeline');
 
     this.quoteTokensLower = Object.values(config.quoteTokens).map((a) => a.toLowerCase());
+
+    // DexScreener retry queue — continuation re-drives onDexHit().
+    this.dexQueue = new DexscreenerQueue({
+      retryIntervalMs: config.dexscreener.retryIntervalMs,
+      maxAttempts    : config.dexscreener.maxAttempts,
+      maxSize        : config.dexscreener.queueMaxSize,
+      tickIntervalMs : config.dexscreener.tickIntervalMs,
+      fetchPair      : (pairAddress) => fetchPair(pairAddress),
+      onHit          : (payload, dexData) => this._continueAfterDex(payload, dexData),
+    });
 
     // Stats (read by heartbeat).
     this.enrichedCount = 0;
@@ -42,10 +64,10 @@ class Pipeline {
     this.firehoseCount = 0;
   }
 
-  start() { /* listener + watcher driven; no tick loop */ }
-  stop()  { /* no-op */ }
+  start() { this.dexQueue.start(); }
+  stop()  { this.dexQueue.stop(); }
 
-  // ─── Stage 1: detection → quote filter + dedupe + FIREHOSE ──────────────────
+  // ─── Stage 1: detection → quote filter + dedupe ─────────────────────────────
   async onPool(evt) {
     const { token0, token1, pool, variant, fee, txHash, blockNumber, detectedAt } = evt;
 
@@ -77,154 +99,165 @@ class Pipeline {
       variant, fee, txHash, blockNumber, detectedAt, seenKey,
     };
 
-    // FIREHOSE — fire immediately on every fresh detection (debug stream).
-    this.firehoseCount += 1;
-    await this._fireFirehose(payload);
-
-    // Kick enrichment + threshold evaluation.
     try {
-      await this._evaluate(payload);
+      await this._enrichAndRoute(payload);
     } catch (err) {
-      this.log.error('evaluation failed', { pool: p, tokenAddress, error: err.message });
+      this.log.error('enrich/route failed', { pool: p, tokenAddress, error: err.message });
     }
   }
 
-  // ─── Stage 2: enrich + threshold gates → ALPHA ──────────────────────────────
-  async _evaluate(payload, isRecheck = false) {
-    const { pool, tokenAddress, quoteAddress, token0, token1, variant } = payload;
-    const t = this.config.thresholds;
-
+  // ─── Stage 2: on-chain enrich → DexScreener (queue on miss) ─────────────────
+  async _enrichAndRoute(payload) {
     const enr = await enrichPair({
       cfg          : this.config,
       url          : this.config.rpcUrl,
       chain        : this.config.chain,
-      pool, tokenAddress, quoteAddress, token0, token1, variant,
+      pool         : payload.pool,
+      tokenAddress : payload.tokenAddress,
+      quoteAddress : payload.quoteAddress,
+      token0       : payload.token0,
+      token1       : payload.token1,
+      variant      : payload.variant,
       blockNumber  : payload.blockNumber,
+      txHash       : payload.txHash,
     });
     this.enrichedCount += 1;
 
     if (!enr.ok) {
-      this.log.info('enrich miss', { pool, reason: enr.reason });
+      // Token metadata couldn't be read on-chain — nothing meaningful to alert.
+      this.log.info('enrich miss (on-chain)', { pool: payload.pool, reason: enr.reason });
       return;
     }
 
-    const flags = [variant];
+    // Carry the on-chain enrichment forward on the payload so the DexScreener
+    // retry continuation has it without re-enriching.
+    payload.enr = enr;
 
-    // Age gate (cheapest).
-    if (enr.ageMinutes != null && enr.ageMinutes > t.maxAgeMinutes) {
-      this.log.info('reject: age too old', { pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes });
-      return;
-    }
-
-    // Liquidity gate. If below floor on first pass, hand to the liquidity
-    // watcher (borderline) rather than dropping — it may fill later.
-    if (!(enr.liquidityUsd != null && enr.liquidityUsd >= t.minLiquidityUsd)) {
-      if (!isRecheck && this.watcher) {
-        this.log.info('borderline: liq below floor → watching', {
-          pool, symbol: enr.symbol, liquidityUsd: enr.liquidityUsd,
+    const dex = await fetchPair(payload.pool);
+    if (!dex.ok) {
+      if (dex.reason === 'empty') {
+        const queued = this.dexQueue.enqueue(payload);
+        this.log.info('dexscreener miss → queued for retry', {
+          pool: payload.pool, symbol: enr.symbol, queued, depth: this.dexQueue.queueDepth,
         });
-        this.watcher.watch(pool, payload);
       } else {
-        this.log.info('reject: liq below floor', {
-          pool, symbol: enr.symbol, liquidityUsd: enr.liquidityUsd,
+        // Transient HTTP/network error — also queue (it'll resolve or drop).
+        this.dexQueue.enqueue(payload);
+        this.log.debug('dexscreener error → queued for retry', {
+          pool: payload.pool, error: dex.reason,
         });
       }
       return;
     }
 
-    // Top-5 holder concentration gate. Unknown → flag, don't reject.
-    if (enr.top5HolderPct == null) {
-      flags.push('top5-unknown');
-    } else if (enr.top5HolderPct > t.maxTop5HolderPct) {
-      this.log.info('reject: top5 concentration too high', {
-        pool, symbol: enr.symbol, top5HolderPct: enr.top5HolderPct.toFixed(2), floor: t.maxTop5HolderPct,
-      });
-      return;
-    }
-
-    // Dev share gate. Unknown → flag, don't reject.
-    if (enr.devSharePct == null) {
-      flags.push('dev-share-unknown');
-    } else if (enr.devSharePct > t.maxDevSharePct) {
-      this.log.info('reject: dev share too high', {
-        pool, symbol: enr.symbol, devSharePct: enr.devSharePct.toFixed(2), floor: t.maxDevSharePct,
-      });
-      return;
-    }
-
-    // Honeypot gate (V2 only). Unknown → flag; explicit false → reject.
-    if (variant === 'uniswap-v2') {
-      if (enr.sellable === false) {
-        this.log.info('reject: honeypot (not sellable)', { pool, symbol: enr.symbol });
-        return;
-      }
-      if (enr.sellable == null) flags.push('honeypot-unknown');
-    }
-
-    // PASS → alpha alert.
-    const alert = this._buildAlert(enr, 'alpha', flags);
-    this.alertCount += 1;
-    this.log.info('PASS → dispatching ALPHA alert', {
-      symbol: alert.symbol, liquidityUsd: alert.liquidityUsd, ageMinutes: alert.ageMinutes,
-      top5: enr.top5HolderPct, dev: enr.devSharePct, pool,
-    });
-    await sendAlert(this.config.alphaChatId, alert, { botToken: this.config.telegramBotToken });
+    await this._continueAfterDex(payload, dex.data);
   }
 
-  // Re-evaluate a borderline pair whose liquidity has since arrived.
-  async onLiquidityReady(payload) {
-    this.log.info('liquidity ready → re-evaluating', { pool: payload.pool });
+  // ─── Stage 3: Etherscan holders → build payload → firehose → alpha ──────────
+  async _continueAfterDex(payload, dexData) {
+    const enr = payload.enr;
+    if (!enr) {
+      this.log.warn('continuation missing on-chain enrichment', { pool: payload.pool });
+      return;
+    }
+
+    // Etherscan holders count (cached 5 min/token; null → shown as N/A).
+    let holders = null;
     try {
-      await this._evaluate(payload, true);
+      holders = await this.etherscan.getHolderCount(enr.tokenAddress);
     } catch (err) {
-      this.log.error('recheck evaluation failed', { pool: payload.pool, error: err.message });
+      this.log.debug('holder count failed', { token: enr.tokenAddress, error: err.message });
     }
+
+    const full = this._buildPayload(enr, dexData, holders);
+
+    // Compute display flags (high_top5, high_dev, low_volume_per_holder,
+    // age_mismatch) from the merged data.
+    full.flags = computeFlags(full, this.config.thresholds);
+
+    // FIREHOSE — ALWAYS, with full data.
+    full.tier = 'firehose';
+    this.firehoseCount += 1;
+    await sendAlert(this.config.firehoseChatId, full, { botToken: this.config.telegramBotToken });
+    this.log.info('FIREHOSE dispatched', {
+      symbol: full.symbol, liq: full.liquidityUsd, age: full.ageSeconds, pool: full.pairAddress,
+    });
+
+    // ─── Threshold check → ALPHA ──────────────────────────────────────────────
+    const t = this.config.thresholds;
+    const liqOk  = Number.isFinite(full.liquidityUsd) && full.liquidityUsd >= t.minLiquidityUsd;
+    const ageOk  = Number.isFinite(full.ageMinutes)   && full.ageMinutes  <= t.maxAgeMinutes;
+    const top5Ok = full.top5HolderPct != null && full.top5HolderPct < t.maxTop5HolderPct;
+
+    if (!(liqOk && ageOk && top5Ok)) {
+      this.log.info('below alpha thresholds → firehose only', {
+        symbol: full.symbol, liqOk, ageOk, top5Ok,
+        liq: full.liquidityUsd, ageMin: full.ageMinutes, top5: full.top5HolderPct,
+      });
+      return;
+    }
+
+    const alpha = { ...full, tier: 'alpha' };
+    this.alertCount += 1;
+    await sendAlert(this.config.alphaChatId, alpha, { botToken: this.config.telegramBotToken });
+    this.log.info('PASS → ALPHA dispatched', {
+      symbol: alpha.symbol, liq: alpha.liquidityUsd, ageMin: alpha.ageMinutes,
+      top5: alpha.top5HolderPct, dev: alpha.devSharePct, pool: alpha.pairAddress,
+    });
   }
 
-  // ─── Helpers ────────────────────────────────────────────────────────────────
-  async _fireFirehose(payload) {
-    const alert = {
-      tier         : 'firehose',
-      tokenAddress : payload.tokenAddress,
-      pairAddress  : payload.pool,
-      symbol       : payload.tokenAddress.slice(0, 8),
-      name         : 'New pair detected',
-      variant      : payload.variant,
-      ageMinutes   : 0,
-      liquidityUsd : null,
-      top5HolderPct: null,
-      devSharePct  : null,
-      flags        : [payload.variant, 'unenriched'],
-      links        : {
-        explorer    : `https://etherscan.io/token/${payload.tokenAddress}`,
-        dexscreener : `https://dexscreener.com/ethereum/${payload.pool}`,
-      },
-    };
-    await sendAlert(this.config.firehoseChatId, alert, { botToken: this.config.telegramBotToken });
-  }
-
-  _buildAlert(enr, tier, flags) {
+  // ─── Merge on-chain enrichment + DexScreener into a full alert payload ──────
+  _buildPayload(enr, dex, holders) {
     return {
-      tier,
+      tier         : 'firehose',
       tokenAddress : enr.tokenAddress,
       pairAddress  : enr.pairAddress,
-      symbol       : enr.symbol || enr.tokenAddress.slice(0, 8),
-      name         : enr.name || enr.symbol || 'Unknown',
+      symbol       : (dex.symbol || enr.symbol || enr.tokenAddress.slice(0, 8)),
+      name         : (dex.name   || enr.name   || enr.symbol || 'Unknown'),
       variant      : enr.variant,
-      ageMinutes   : Number.isFinite(enr.ageMinutes) ? enr.ageMinutes : 0,
-      liquidityUsd : enr.liquidityUsd,
+      dexId        : dex.dexId,
+      labels       : dex.labels,
+
+      // Age — authoritative on-chain age in seconds + minutes.
+      ageSeconds   : enr.ageSeconds,
+      ageMinutes   : enr.ageMinutes,
+      dexPairCreatedAtMs: dex.pairCreatedAtMs,
+
+      // Market data from DexScreener (preferred) with on-chain liquidity as
+      // a fallback when DexScreener omits it.
+      liquidityUsd : Number.isFinite(dex.liquidityUsd) ? dex.liquidityUsd : enr.liquidityUsd,
+      marketCap    : dex.marketCap,
+      fdv          : dex.fdv,
+      priceUsd     : dex.priceUsd,
+      volumeH1     : dex.volumeH1,
+      volumeH24    : dex.volumeH24,
+      txnsH1Buys   : dex.txnsH1Buys,
+      txnsH1Sells  : dex.txnsH1Sells,
+      txnsH24Buys  : dex.txnsH24Buys,
+      txnsH24Sells : dex.txnsH24Sells,
+      priceChangeH1 : dex.priceChangeH1,
+      priceChangeH24: dex.priceChangeH24,
+
+      // On-chain holder analytics.
+      holders      : holders,
       top5HolderPct: enr.top5HolderPct,
       devSharePct  : enr.devSharePct,
-      flags,
-      links        : enr.links,
+
+      flags        : [],
+      links: {
+        explorer    : enr.links.explorer    || `https://etherscan.io/token/${enr.tokenAddress}`,
+        dexscreener : (dex.url) || enr.links.dexscreener || `https://dexscreener.com/ethereum/${enr.pairAddress}`,
+      },
     };
   }
 
   stats() {
+    const q = this.dexQueue.stats();
     return {
-      enriched: this.enrichedCount,
-      alerts  : this.alertCount,
-      firehose: this.firehoseCount,
+      enriched    : this.enrichedCount,
+      alerts      : this.alertCount,
+      firehose    : this.firehoseCount,
+      dexQueue    : q,
     };
   }
 }
