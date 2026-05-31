@@ -221,12 +221,15 @@ function trimPrice(v) {
 // ─── Send ────────────────────────────────────────────────────────────────────
 async function postMessage(botToken, chatId, text, opts = {}) {
   const url = `${API_BASE}/bot${botToken}/sendMessage`;
+  // parseMode: undefined => HTML (default); null/'' => omit (plain text).
+  // Using `in` so callers can explicitly pass null to send plain text.
+  const parseMode = ('parseMode' in opts) ? opts.parseMode : 'HTML';
   const body = {
     chat_id: chatId,
     text,
-    parse_mode: opts.parseMode ?? 'HTML',
     disable_web_page_preview: opts.disablePreview ?? true,
   };
+  if (parseMode) body.parse_mode = parseMode;
 
   const ctrl = new AbortController();
   const timeoutHandle = setTimeout(() => ctrl.abort(), SEND_TIMEOUT_MS);
@@ -243,7 +246,7 @@ async function postMessage(botToken, chatId, text, opts = {}) {
     if (!res.ok || !data.ok) {
       const desc = data.description || `HTTP ${res.status}`;
       // Parse failure → retry as plain text so the alert still lands.
-      if (/can't parse entities/i.test(desc) && body.parse_mode) {
+      if (/can't parse entities/i.test(desc) && parseMode) {
         log.warn('HTML parse failed; retrying as plain text', { desc });
         const retryBody = { ...body };
         delete retryBody.parse_mode;
@@ -285,7 +288,7 @@ async function sendText(chatId, text, opts = {}) {
   const job = q.chain.then(async () => {
     const elapsed = Date.now() - q.lastSentAt;
     if (elapsed < throttleMs) await sleep(throttleMs - elapsed);
-    const r = await postMessage(botToken, chatId, text, { parseMode: undefined });
+    const r = await postMessage(botToken, chatId, text, { parseMode: null });
     q.lastSentAt = Date.now();
     if (!r.ok) log.error('text send failed', { chatId, error: r.error });
     return r;
