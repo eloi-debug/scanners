@@ -1,0 +1,39 @@
+[Unit]
+Description=Ethereum mainnet low-cap token scanner
+After=network-online.target
+Wants=network-online.target
+
+# Never rate-limit restarts. With Restart=always + RestartSec=10, worst case
+# during a sustained outage is one restart every 10s — negligible CPU, much
+# better than systemd giving up and leaving the scanner dead.
+# (Must live in [Unit], not [Service] — systemd ignores it otherwise.)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=agencyboldsights
+WorkingDirectory=/home/agencyboldsights/scanners/eth-scanner
+EnvironmentFile=/home/agencyboldsights/scanners/eth-scanner/.env
+ExecStart=/usr/bin/node src/index.js
+
+# Restart=always covers ALL exits (success, failure, signal). on-failure does
+# NOT cover code=0 exits — which is what happened on 2026-05-19 when the WS
+# closed cleanly during the listener's reconnect window. The process exited
+# code=0 and systemd correctly did nothing. always restarts on anything.
+Restart=always
+RestartSec=10
+
+StandardOutput=append:/var/log/eth-scanner.log
+StandardError=append:/var/log/eth-scanner.log
+
+# Resource safety — kill the process if it balloons past 256MB
+MemoryMax=256M
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/agencyboldsights/scanners /var/log
+
+[Install]
+WantedBy=multi-user.target

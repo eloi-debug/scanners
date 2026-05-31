@@ -1,0 +1,22 @@
+{
+  "name": "eth-scanner",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ethereum mainnet (1) low-cap token scanner — Uniswap v2 + Uniswap v3. Federated, process-independent, no shared state.",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "DRY_RUN=1 node src/index.js",
+    "test:config": "node scripts/test-config.js",
+    "test:listener": "node scripts/test-listener.js",
+    "test:enricher": "node scripts/test-enricher.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "ws": "^8.18.0"
+  },
+  "license": "UNLICENSED"
+}
