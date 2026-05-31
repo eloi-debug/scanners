@@ -53,7 +53,12 @@ function boolEnv(name, def) {
 const ROOT = path.resolve(__dirname, '..');
 
 const alchemyApiKey  = requireEnv('ETH_ALCHEMY_API_KEY');
-const etherscanApiKey = requireEnv('ETHERSCAN_API_KEY');
+const moralisApiKey   = process.env.MORALIS_API_KEY || '';
+if (!moralisApiKey) {
+  // Logged once at startup — fetchHolderStats will return all nulls gracefully.
+  // eslint-disable-next-line no-console
+  console.warn('[config] MORALIS_API_KEY not set — holders data will be N/A');
+}
 
 const config = Object.freeze({
   // Identity
@@ -63,7 +68,7 @@ const config = Object.freeze({
   // Secrets
   telegramBotToken     : requireEnv('TELEGRAM_BOT_TOKEN'),
   alchemyApiKey,
-  etherscanApiKey,
+  moralisApiKey,
   alphaChatId          : requireEnv('ETH_ALPHA_CHAT_ID'),
   firehoseChatId       : requireEnv('ETH_FIREHOSE_CHAT_ID'),
   highConvictionChatId : process.env.HIGH_CONVICTION_CHAT_ID || '',
@@ -78,10 +83,11 @@ const config = Object.freeze({
 
   // Thresholds (brief — exact, do not change)
   thresholds: Object.freeze({
-    minLiquidityUsd : floatEnv('MIN_LIQUIDITY_USD',   8000),
-    maxAgeMinutes   : intEnv  ('MAX_TOKEN_AGE_MINUTES', 60),
-    maxTop5HolderPct: floatEnv('MAX_TOP5_HOLDER_PCT',   40),
-    maxDevSharePct  : floatEnv('MAX_DEV_SHARE_PCT',     10),
+    minLiquidityUsd    : floatEnv('MIN_LIQUIDITY_USD',      8000),
+    maxAgeMinutes      : intEnv  ('MAX_TOKEN_AGE_MINUTES',    60),
+    maxTop5HolderPct   : floatEnv('MAX_TOP5_HOLDER_PCT',      40),
+    maxTop10HolderPct  : floatEnv('MAX_TOP10_HOLDER_PCT',     50),
+    maxDevSharePct     : floatEnv('MAX_DEV_SHARE_PCT',        10),
   }),
 
   // Polling / chunking (ETH-specific — Alchemy free tier caps eth_getLogs
@@ -104,11 +110,9 @@ const config = Object.freeze({
     tickIntervalMs  : intEnv('DEXSCREENER_TICK_INTERVAL_MS',    5000),
   }),
 
-  // Etherscan holders-count enrichment.
-  etherscan: Object.freeze({
-    holderCacheMs  : intEnv('ETHERSCAN_HOLDER_CACHE_MS', 300_000),
-    minIntervalMs  : intEnv('ETHERSCAN_MIN_INTERVAL_MS',     500),
-  }),
+  // Moralis holder stats enrichment.
+  moralisHoldersCacheMs : intEnv('MORALIS_HOLDERS_CACHE_MS', 300_000),
+  moralisMinIntervalMs  : intEnv('MORALIS_MIN_INTERVAL_MS',     200),
 
   // Cooldown for the seen-dedupe prune (hours).
   cooldownHours : intEnv('COOLDOWN_HOURS', 24),

@@ -1,5 +1,39 @@
 # eth-scanner — build notes & deviations (for parent agent)
 
+## Etherscan → Moralis swap (rev: holders Pro-gating resolved)
+
+Etherscan `tokenholdercount` was Pro-gated on V2, returning only N/A on the
+free tier. Replaced with Moralis `/erc20/<token>/holders` (50 CU/call, 800
+calls/day free tier). New fields available: `totalHolders`, `holderChange`
+(h1/h24), `acquisitionMix` (swap/transfer/airdrop), `holderSupply` top10/top25
+supplyPercent. Cached 5 min per token.
+
+### Files changed
+- **NEW** `src/lib/moralis.js` — Moralis holder stats: self-throttled 5 req/s,
+  5-min per-token cache, retry-once on 429, AbortController 8s timeout,
+  graceful null on error/disabled, heartbeat counters.
+- **DELETED** `src/lib/etherscan.js` — holders was its only use.
+- **MODIFIED** `src/config.js` — added `moralisApiKey`, `moralisHoldersCacheMs`,
+  `moralisMinIntervalMs`, `thresholds.maxTop10HolderPct`=50; removed
+  `etherscanApiKey`, `etherscan.holderCacheMs`, `etherscan.minIntervalMs`.
+- **MODIFIED** `src/pipeline.js` — replaced Etherscan call with
+  `moralis.fetchHolderStats()`; enriched payload gains `holders`,
+  `holderChangeH1`, `holderChangeH24`, `acquisitionMix`, `top10HolderPct`,
+  `top25HolderPct`; threshold uses `effectiveTopPct = top10HolderPct ?? top5HolderPct`
+  vs `maxTop10HolderPct`; reject log includes `top5Proxy`, `top10Real`, `effective`.
+- **MODIFIED** `src/lib/telegram.js` — `formatAlert()` renders two richer lines
+  when Moralis data present; falls back to old single line when null.
+  `computeFlags()` gains `airdrop_heavy` (>30% airdrop) and `holders_shrinking`
+  (lost >5 holders/h) flags; `high_top5` now uses `effectiveTopPct`.
+- **MODIFIED** `src/heartbeat.js` — `moralis_cache_hits`, `moralis_calls_total`,
+  `moralis_errors_total` replace `etherscan_*`; `moralis_last_error` logged at
+  warn level then cleared.
+- **MODIFIED** `src/index.js` — wires `moralis` module instead of
+  `EtherscanClient`; startup message references `top10<N%`.
+- **MODIFIED** `.env.example` / `.env` — `MORALIS_API_KEY`, `MORALIS_HOLDERS_CACHE_MS`,
+  `MORALIS_MIN_INTERVAL_MS`, `MAX_TOP10_HOLDER_PCT`=50 replace `ETHERSCAN_*`.
+
+
 Built to mirror base-scanner / bsc-scanner architecture, with the ETH-specific
 polling + chunking constraints from the brief. All code is production-ready
 (no TODOs/stubs in the execution path).

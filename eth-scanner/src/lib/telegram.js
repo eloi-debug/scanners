@@ -104,18 +104,22 @@ function escapeHtml(s) {
 
 /**
  * Compute the flags array from an enriched payload + thresholds.
- *   - high_top5: top5 ≥ MAX_TOP5_HOLDER_PCT (only firehose reaches here; alpha
- *     would already be blocked).
+ *   - high_top5: top5 ≥ MAX_TOP5_HOLDER_PCT (uses effectiveTopPct —
+ *     top10HolderPct preferred, falling back to top5HolderPct proxy).
  *   - high_dev: dev share ≥ MAX_DEV_SHARE_PCT.
  *   - low_volume_per_holder: holders > 0 AND volH1 / holders < $5.
  *   - age_mismatch: |onChainAgeSec − (now − pairCreatedAtMs)/1000| > 300.
+ *   - airdrop_heavy: acquisitionMix.airdrop / totalHolders > 0.3 (>30% airdropped).
+ *   - holders_shrinking: holderChangeH1.change < -5 (lost >5 holders in last hour).
  */
 function computeFlags(p, thresholds) {
   const flags = [];
   const t = thresholds || {};
 
-  if (p.top5HolderPct != null && t.maxTop5HolderPct != null &&
-      p.top5HolderPct >= t.maxTop5HolderPct) {
+  // Use effectiveTopPct (Moralis top10 preferred, on-chain top5 proxy as fallback).
+  const effectiveTopPct = p.top10HolderPct ?? p.top5HolderPct;
+  if (effectiveTopPct != null && t.maxTop5HolderPct != null &&
+      effectiveTopPct >= t.maxTop5HolderPct) {
     flags.push('high_top5');
   }
   if (p.devSharePct != null && t.maxDevSharePct != null &&
@@ -129,17 +133,34 @@ function computeFlags(p, thresholds) {
     const dexAgeSec = (Date.now() - p.dexPairCreatedAtMs) / 1000;
     if (Math.abs(p.ageSeconds - dexAgeSec) > 300) flags.push('age_mismatch');
   }
+  // Moralis-derived flags.
+  if (p.acquisitionMix && p.holders > 0) {
+    if (p.acquisitionMix.airdrop / p.holders > 0.3) flags.push('airdrop_heavy');
+  }
+  if (p.holderChangeH1 && p.holderChangeH1.change < -5) {
+    flags.push('holders_shrinking');
+  }
   return flags;
 }
 
 /**
  * Render a fully-enriched alert payload to a Telegram HTML string.
  *
+ * When Moralis data is present, renders two richer lines:
+ *   👥 Holders: 142  (+5 1h, +12 24h)
+ *   🎯 Top10: 38%  •  Top25: 52%  •  Dev: 4%
+ *   🧪 Acq: 89 swap / 50 transfer / 3 airdrop
+ *
+ * When Moralis is null, falls back to old single line:
+ *   👥 Holders: N/A • Top5: 32% • Dev: 4%
+ *
  * Expected payload fields (numbers may be null → shown as N/A):
  *   tier ('firehose'|'alpha'), name, symbol, tokenAddress, pairAddress,
  *   dexId, labels[], variant, ageSeconds, liquidityUsd, marketCap, fdv,
  *   priceUsd, volumeH1, volumeH24, txnsH1Buys, txnsH1Sells, holders,
- *   top5HolderPct, devSharePct, priceChangeH1, priceChangeH24, flags[],
+ *   holderChangeH1, holderChangeH24, acquisitionMix,
+ *   top5HolderPct, top10HolderPct, top25HolderPct,
+ *   devSharePct, priceChangeH1, priceChangeH24, flags[],
  *   links{ explorer, dexscreener }.
  */
 function formatAlert(p) {
@@ -171,9 +192,7 @@ function formatAlert(p) {
   const buys  = Number.isFinite(p.txnsH1Buys)  ? p.txnsH1Buys  : 'N/A';
   const sells = Number.isFinite(p.txnsH1Sells) ? p.txnsH1Sells : 'N/A';
 
-  const holders = Number.isFinite(p.holders) ? String(p.holders) : 'N/A';
-  const top5    = p.top5HolderPct == null ? 'N/A' : formatPct(p.top5HolderPct);
-  const dev     = p.devSharePct  == null ? 'N/A' : formatPct(p.devSharePct);
+  const dev = p.devSharePct == null ? 'N/A' : formatPct(p.devSharePct);
 
   const chg1  = formatChange(p.priceChangeH1);
   const chg24 = formatChange(p.priceChangeH24);
@@ -192,6 +211,42 @@ function formatAlert(p) {
 
   const passedLine = isAlpha ? '🟢 PASSED THRESHOLDS\n\n' : '';
 
+  // ─── Holder lines: Moralis-rich vs legacy fallback ───────────────────────
+  let holderLines;
+
+  const hasMoralis = p.holders != null; // totalHolders present → Moralis responded
+
+  if (hasMoralis) {
+    // Line 1: holders count + optional change parenthetical.
+    const holdersStr = String(p.holders);
+    let changeParens = '';
+    if (p.holderChangeH1 != null && p.holderChangeH24 != null) {
+      const sign1  = p.holderChangeH1.change  >= 0 ? '+' : '';
+      const sign24 = p.holderChangeH24.change >= 0 ? '+' : '';
+      changeParens = ` (${sign1}${p.holderChangeH1.change} 1h, ${sign24}${p.holderChangeH24.change} 24h)`;
+    }
+    const line1 = `👥 Holders: ${holdersStr}${changeParens}`;
+
+    // Line 2: top10 / top25 / dev.
+    const top10Str = p.top10HolderPct != null ? formatPct(p.top10HolderPct) : 'N/A';
+    const top25Str = p.top25HolderPct != null ? formatPct(p.top25HolderPct) : 'N/A';
+    const line2 = `🎯 Top10: ${top10Str}  •  Top25: ${top25Str}  •  Dev: ${dev}`;
+
+    // Line 3: acquisition mix (only when present AND totalHolders > 0).
+    let line3 = '';
+    if (p.acquisitionMix && p.holders > 0) {
+      const { swap, transfer, airdrop } = p.acquisitionMix;
+      line3 = `\n🧪 Acq: ${swap} swap / ${transfer} transfer / ${airdrop} airdrop`;
+    }
+
+    holderLines = `${line1}\n${line2}${line3}`;
+  } else {
+    // Legacy fallback: single line with top5 proxy.
+    const holders5 = Number.isFinite(p.holders) ? String(p.holders) : 'N/A';
+    const top5     = p.top5HolderPct == null ? 'N/A' : formatPct(p.top5HolderPct);
+    holderLines = `👥 Holders: ${holders5} • Top5: ${top5} • Dev: ${dev}`;
+  }
+
   return (
     `${passedLine}${header}\n\n` +
     `📛 ${name} (${sym})\n` +
@@ -203,7 +258,7 @@ function formatAlert(p) {
     `💲 Price: ${price}\n` +
     `📊 Vol 1h: ${volH1}  •  24h: ${volH24}\n` +
     `🔁 Txns 1h: ${buys} buys / ${sells} sells\n` +
-    `👥 Holders: ${holders}  •  Top5: ${top5}  •  Dev: ${dev}\n` +
+    `${holderLines}\n` +
     `📉 Change: 1h ${chg1}  •  24h ${chg24}\n` +
     flagsLine +
     `\n🔗 <a href="${explorer}">Etherscan</a> • <a href="${dexUrl}">Dexscreener</a>`

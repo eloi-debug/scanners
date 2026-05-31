@@ -27,13 +27,13 @@ const { Storage }          = require('./storage');
 const { Heartbeat }        = require('./heartbeat');
 const { EthListener }      = require('./listener');
 const { Pipeline }         = require('./pipeline');
-const { EtherscanClient }  = require('./lib/etherscan');
+const moralis              = require('./lib/moralis');
 const { sendText }         = require('./lib/telegram');
 const { createLogger }     = require('./lib/logger');
 
 const log = createLogger('eth-scanner');
 
-let storage, heartbeat, listener, pipeline, etherscan;
+let storage, heartbeat, listener, pipeline;
 let shuttingDown = false;
 let keepAlive    = null;
 
@@ -52,16 +52,9 @@ async function main() {
   });
   storage.load();
 
-  // 2. Etherscan client (holders count, cached 5 min/token, self-throttled).
-  etherscan = new EtherscanClient({
-    apiKey       : config.etherscanApiKey,
-    cacheMs      : config.etherscan.holderCacheMs,
-    minIntervalMs: config.etherscan.minIntervalMs,
-  });
-
-  // 3. Pipeline (detect → on-chain enrich → DexScreener[+retry queue] →
-  //    Etherscan holders → firehose → threshold → alpha).
-  pipeline = new Pipeline({ config, storage, etherscan });
+  // 2. Pipeline (detect → on-chain enrich → DexScreener[+retry queue] →
+  //    Moralis holder stats → firehose → threshold → alpha).
+  pipeline = new Pipeline({ config, storage });
   pipeline.start();
 
   // 4. Listener — polling, chunked eth_getLogs (≤MAX_BLOCK_RANGE blocks)
@@ -84,14 +77,14 @@ async function main() {
   heartbeat = new Heartbeat({
     filePath: config.paths.heartbeat,
     chain   : config.chain,
-    listener, pipeline, etherscan,
+    listener, pipeline, moralis,
   });
   heartbeat.start();
 
   // 6. Startup ping to BOTH channels (best-effort — does not block startup).
   const startupMsg =
     `🟢 ETH scanner online | V2+V3 | thresholds: liq≥$${config.thresholds.minLiquidityUsd}, ` +
-    `age≤${config.thresholds.maxAgeMinutes}m, top5<${config.thresholds.maxTop5HolderPct}%`;
+    `age≤${config.thresholds.maxAgeMinutes}m, top10<${config.thresholds.maxTop10HolderPct}%`;
   try {
     if (!config.dryRun) {
       await sendText(config.alphaChatId,    startupMsg, { botToken: config.telegramBotToken });

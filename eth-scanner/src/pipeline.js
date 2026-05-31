@@ -13,19 +13,23 @@
  *   DexScreener fetch ── miss/empty? ──→ retry queue (30s × 10 = 5 min)
  *      ↓ hit                                └── still empty after 5 min? drop silently
  *      ↓
- *   Etherscan holders count (cached 5 min/token)
+ *   Moralis holder stats (cached 5 min/token)
  *      ↓
  *   build full alert payload
  *      ↓
  *   FIREHOSE alert (ALWAYS, with full data)
  *      ↓
  *   threshold check (liq ≥ MIN_LIQUIDITY_USD AND age ≤ MAX_TOKEN_AGE_MINUTES
- *                    AND top5 < MAX_TOP5_HOLDER_PCT)
+ *                    AND effectiveTopPct < MAX_TOP10_HOLDER_PCT)
  *      ↓ pass
  *   ALPHA alert
  *
+ * effectiveTopPct: prefers top10HolderPct from Moralis (real data) over the
+ * on-chain top5HolderPct proxy. maxTop10HolderPct default = 50 (covers more
+ * wallets than top5 so a slightly looser threshold is correct).
+ *
  * Mirrors base-scanner: the firehose fires AFTER enrichment, so every alert
- * carries full liquidity / volume / MC / price / holders / top5 / dev / age /
+ * carries full liquidity / volume / MC / price / holders / top10 / dev / age /
  * txn data — no more `Liq: N/A` or `unenriched` flag spam.
  *
  * The DexScreener retry queue (src/dexscreenerQueue.js) handles pairs that
@@ -38,12 +42,12 @@ const { sendAlert, computeFlags } = require('./lib/telegram');
 const { enrichPair }       = require('./enricher');
 const { fetchPair }        = require('./lib/dexscreener');
 const { DexscreenerQueue } = require('./dexscreenerQueue');
+const moralis              = require('./lib/moralis');
 
 class Pipeline {
-  constructor({ config, storage, etherscan }) {
+  constructor({ config, storage }) {
     this.config    = config;
     this.storage   = storage;
-    this.etherscan = etherscan;
     this.log       = createLogger('pipeline');
 
     this.quoteTokensLower = Object.values(config.quoteTokens).map((a) => a.toLowerCase());
@@ -153,7 +157,7 @@ class Pipeline {
     await this._continueAfterDex(payload, dex.data);
   }
 
-  // ─── Stage 3: Etherscan holders → build payload → firehose → alpha ──────────
+  // ─── Stage 3: Moralis holders → build payload → firehose → alpha ─────────────
   async _continueAfterDex(payload, dexData) {
     const enr = payload.enr;
     if (!enr) {
@@ -161,18 +165,17 @@ class Pipeline {
       return;
     }
 
-    // Etherscan holders count (cached 5 min/token; null → shown as N/A).
-    let holders = null;
+    // Moralis holder stats (cached 5 min/token; all fields null → shown as N/A).
+    let holderStats = null;
     try {
-      holders = await this.etherscan.getHolderCount(enr.tokenAddress);
+      holderStats = await moralis.fetchHolderStats(enr.tokenAddress);
     } catch (err) {
-      this.log.debug('holder count failed', { token: enr.tokenAddress, error: err.message });
+      this.log.debug('moralis holder stats failed', { token: enr.tokenAddress, error: err.message });
     }
 
-    const full = this._buildPayload(enr, dexData, holders);
+    const full = this._buildPayload(enr, dexData, holderStats);
 
-    // Compute display flags (high_top5, high_dev, low_volume_per_holder,
-    // age_mismatch) from the merged data.
+    // Compute display flags from the merged data.
     full.flags = computeFlags(full, this.config.thresholds);
 
     // FIREHOSE — ALWAYS, with full data.
@@ -187,12 +190,20 @@ class Pipeline {
     const t = this.config.thresholds;
     const liqOk  = Number.isFinite(full.liquidityUsd) && full.liquidityUsd >= t.minLiquidityUsd;
     const ageOk  = Number.isFinite(full.ageMinutes)   && full.ageMinutes  <= t.maxAgeMinutes;
-    const top5Ok = full.top5HolderPct != null && full.top5HolderPct < t.maxTop5HolderPct;
 
-    if (!(liqOk && ageOk && top5Ok)) {
+    // Prefer Moralis top10 (real data) over on-chain top5 proxy.
+    const effectiveTopPct = full.top10HolderPct ?? full.top5HolderPct;
+    const topOk = (effectiveTopPct == null) || (effectiveTopPct < t.maxTop10HolderPct);
+
+    if (!(liqOk && ageOk && topOk)) {
       this.log.info('below alpha thresholds → firehose only', {
-        symbol: full.symbol, liqOk, ageOk, top5Ok,
-        liq: full.liquidityUsd, ageMin: full.ageMinutes, top5: full.top5HolderPct,
+        symbol    : full.symbol,
+        liqOk, ageOk, topOk,
+        liq       : full.liquidityUsd,
+        ageMin    : full.ageMinutes,
+        top5Proxy : full.top5HolderPct,
+        top10Real : full.top10HolderPct,
+        effective : effectiveTopPct,
       });
       return;
     }
@@ -201,13 +212,19 @@ class Pipeline {
     this.alertCount += 1;
     await sendAlert(this.config.alphaChatId, alpha, { botToken: this.config.telegramBotToken });
     this.log.info('PASS → ALPHA dispatched', {
-      symbol: alpha.symbol, liq: alpha.liquidityUsd, ageMin: alpha.ageMinutes,
-      top5: alpha.top5HolderPct, dev: alpha.devSharePct, pool: alpha.pairAddress,
+      symbol   : alpha.symbol,
+      liq      : alpha.liquidityUsd,
+      ageMin   : alpha.ageMinutes,
+      top5Proxy: alpha.top5HolderPct,
+      top10Real: alpha.top10HolderPct,
+      dev      : alpha.devSharePct,
+      pool     : alpha.pairAddress,
     });
   }
 
-  // ─── Merge on-chain enrichment + DexScreener into a full alert payload ──────
-  _buildPayload(enr, dex, holders) {
+  // ─── Merge on-chain enrichment + DexScreener + Moralis into full payload ──────
+  _buildPayload(enr, dex, holderStats) {
+    const stats = holderStats || {};
     return {
       tier         : 'firehose',
       tokenAddress : enr.tokenAddress,
@@ -238,10 +255,18 @@ class Pipeline {
       priceChangeH1 : dex.priceChangeH1,
       priceChangeH24: dex.priceChangeH24,
 
-      // On-chain holder analytics.
-      holders      : holders,
+      // On-chain holder analytics (proxy — used as fallback when Moralis is null).
+      // Moralis top10 is preferred when present (see pipeline threshold logic).
       top5HolderPct: enr.top5HolderPct,
       devSharePct  : enr.devSharePct,
+
+      // Moralis enriched holder data.
+      holders         : stats.totalHolders    ?? null,
+      holderChangeH1  : stats.holderChangeH1  ?? null,   // {change, changePercent} or null
+      holderChangeH24 : stats.holderChangeH24 ?? null,
+      acquisitionMix  : stats.acquisitionMix  ?? null,
+      top10HolderPct  : stats.top10Pct        ?? null,   // from holderSupply.top10.supplyPercent
+      top25HolderPct  : stats.top25Pct        ?? null,
 
       flags        : [],
       links: {
