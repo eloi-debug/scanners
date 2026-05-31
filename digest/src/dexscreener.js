@@ -12,11 +12,15 @@
  *     https://api.dexscreener.com/latest/dex/pairs/<chainId>/<pairAddress>
  *
  * The legacy un-scoped form (just `/pairs/<pairAddress>`) returns HTTP 404
- * for every chain we use (base, bsc, ton, tron, solana, hyperliquid). When
- * we send a chain, we MUST include it in the URL. We do still fall back to
- * the un-scoped form when the caller didn't pass a chain — that path is
- * unreliable but at least lets the function attempt a lookup instead of
- * refusing outright.
+ * for every chain we use (base, bsc, ton, tron, solana, hyperliquid), so
+ * a chain is REQUIRED. If the caller doesn't pass one we log and return
+ * null rather than attempting a doomed lookup.
+ *
+ * Two flavours of failure to distinguish in logs:
+ *   - transport error (4xx/5xx/timeout) — actual API problem
+ *   - 200 OK with `pairs: null` or `pairs: []` — pair exists on-chain but
+ *     is no longer indexed by DexScreener (token rugged, liquidity pulled,
+ *     pair burned). This is the dominant failure mode in production.
  *
  * Failures are noisy by design: every distinct failure mode logs one line
  * so operators can tell rate limits from 404s from network errors. The
@@ -80,36 +84,38 @@ function _normalisePair(p) {
  * Fetch live data for a single pair address.
  * Returns null on any failure (caller treats null as "couldn't snapshot").
  *
- * Preferred call: pass `chain` so we hit the chain-scoped endpoint. The
- * un-scoped fallback exists only so legacy callers keep working — it will
- * 404 for every chain we currently scan.
+ * The chain argument is required. DexScreener's un-scoped endpoint 404s
+ * for every chain we currently scan, so we no longer attempt it — calling
+ * without a chain logs once and returns null.
  *
  * @param {string} pairAddress
- * @param {string} [chain]  e.g. 'base', 'bsc', 'solana', 'ton', 'tron'
+ * @param {string} chain  e.g. 'base', 'bsc', 'solana', 'ton', 'tron'
  * @returns {Promise<{priceUsd:number|null, liquidityUsd:number|null,
  *                    volume5mUsd:number|null, volume24hUsd:number|null}|null>}
  */
 async function fetchPair(pairAddress, chain) {
   if (!pairAddress) return null;
-
-  const encoded = encodeURIComponent(pairAddress);
   const chainId = resolveChainId(chain);
-
-  // Try the chain-scoped endpoint first when we have a chain.
-  if (chainId) {
-    const url = `https://api.dexscreener.com/latest/dex/pairs/${chainId}/${encoded}`;
-    const json = await _get(url);
-    const p = json?.pairs?.[0];
-    if (p) return _normalisePair(p);
-    // Fall through to the un-scoped attempt below. DexScreener has
-    // occasional inconsistencies where a pair exists under the un-scoped
-    // form but not under its chain-scoped form, so we try both before
-    // giving up.
+  if (!chainId) {
+    warn(`no chain passed for pair ${pairAddress} — DexScreener requires a chain. Skipping.`);
+    return null;
   }
 
-  const fallbackUrl = `https://api.dexscreener.com/latest/dex/pairs/${encoded}`;
-  const json = await _get(fallbackUrl);
-  const p = json?.pairs?.[0];
+  const encoded = encodeURIComponent(pairAddress);
+  const url = `https://api.dexscreener.com/latest/dex/pairs/${chainId}/${encoded}`;
+  const json = await _get(url);
+  if (!json) return null;  // transport error — already logged in _get()
+
+  const p = json.pairs?.[0];
+  if (!p) {
+    // 200 OK but no pair returned. Token is no longer indexed by
+    // DexScreener — typically because it rugged, lost all liquidity, or
+    // the pair contract was burned. Distinct from a transport error, so
+    // we log it with its own prefix and address so operators can correlate
+    // against the alerts table.
+    warn(`pair not indexed (likely rugged/delisted): chain=${chainId} pair=${pairAddress}`);
+    return null;
+  }
   return _normalisePair(p);
 }
 
