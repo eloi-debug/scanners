@@ -55,6 +55,11 @@ runs in production for at least 24h before the next begins.
 
 ## Prerequisites (VM-side)
 
+> **Setting up a brand-new VM?** See [`GCP_VM_HOSTING.md`](./GCP_VM_HOSTING.md)
+> for a complete A-to-Z guide: VM sizing, firewall rules, SSH, Node/Python
+> install, systemd units, sudoers, backups, and migration steps. This
+> section assumes you already have a working VM.
+
 ```bash
 # Node 20+ (you have it if EarlyRadar runs)
 node --version
