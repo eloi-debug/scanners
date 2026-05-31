@@ -250,21 +250,22 @@ class Pipeline {
     if (sec.isMintable === true)                              flags.push('mintable');
 
     // 4. Deployer analysis (expensive — last gate)
+    // Flag-not-reject pattern (mirrors eth-scanner): serious viral launches
+    // (e.g. bSTOCKS, 帕鲁家族) routinely use fresh deployer wallets. Hard
+    // rejecting on age silently kills the highest-signal pairs. Surface
+    // freshness as a warning flag and let the reader judge.
     const deployer = await analyzeDeployer(this.config.chainId, tokenAddress);
-    if (deployer.ageDays !== null && deployer.ageDays < t.minDeployerAgeDays) {
-      this.log.info('reject: deployer too young', {
-        tokenAddress, symbol: enr.symbol, ageDays: deployer.ageDays, floor: t.minDeployerAgeDays,
-      });
-      return;
-    }
     if (deployer.hasRugHistory) {
       this.log.info('reject: deployer rug history', { tokenAddress, symbol: enr.symbol });
       return;
     }
-    // Soft signal: deployer cleared the floor (0d) but is still under a week
-    // old — surface that on the alert so the reader can apply their own
-    // judgement on freshness-vs-rug risk.
-    if (deployer.ageDays !== null && deployer.ageDays < 7) {
+    if (deployer.ageDays !== null && deployer.ageDays < t.minDeployerAgeDays) {
+      flags.push(`deployer-young ${deployer.ageDays}d (floor ${t.minDeployerAgeDays}d)`);
+      this.log.info('flag: deployer under floor (no reject)', {
+        tokenAddress, symbol: enr.symbol, ageDays: deployer.ageDays, floor: t.minDeployerAgeDays,
+      });
+    } else if (deployer.ageDays !== null && deployer.ageDays < 7) {
+      // Cleared the floor but still <1wk old — softer warning.
       flags.push(`deployer-fresh ${deployer.ageDays}d`);
     }
 
