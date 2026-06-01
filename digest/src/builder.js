@@ -93,13 +93,26 @@ function snapshotAfter(db, alertId, afterIso) {
 
 // ─── Sections ────────────────────────────────────────────────────────────────
 
+// Chains the system actively scans. Order = display order in the header.
+// Solana shown as $SOL even though the chain key is 'solana' (kept short).
+const COVERAGE = [
+  { ticker: 'SOL',  emoji: CHAIN_EMOJI.solana },
+  { ticker: 'BASE', emoji: CHAIN_EMOJI.base },
+  { ticker: 'BSC',  emoji: CHAIN_EMOJI.bsc },
+  { ticker: 'ETH',  emoji: CHAIN_EMOJI.ethereum },
+  { ticker: 'TON',  emoji: CHAIN_EMOJI.ton },
+  { ticker: 'TRON', emoji: CHAIN_EMOJI.tron },
+  { ticker: 'HL',   emoji: CHAIN_EMOJI.hyperliquid },
+];
+
 function sectionHeader(period, fromIso, toIso) {
   const from = new Date(fromIso);
   const to   = new Date(toIso);
   const dateStr = period === 'daily'
     ? from.toISOString().slice(0, 10)
     : `${from.toISOString().slice(0, 10)} → ${new Date(to.getTime() - 1).toISOString().slice(0, 10)}`;
-  return `📊 *${periodLabel(period)} Trenches Report*\n_${dateStr}_`;
+  const coverage = COVERAGE.map((c) => `$${c.ticker}${c.emoji}`).join(' ');
+  return `📊 *${periodLabel(period)} Trenches Report*\n_${dateStr}_\n_Chains covered: ${coverage}_`;
 }
 
 function sectionVolume(alerts) {
