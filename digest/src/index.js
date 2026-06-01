@@ -18,7 +18,7 @@ const { getDb } = require('./db');
 const { runOnce: trackerOnce } = require('./tracker');
 const { buildDigest } = require('./builder');
 const { sendDigest } = require('./telegram');
-const { windowFor, shouldFireToday, tzPartsAt, REPORT_HOUR } = require('./periods');
+const { windowFor, shouldFireToday, tzPartsAt, REPORT_HOUR, ALL_PERIODS } = require('./periods');
 
 const TRACKER_INTERVAL_MS = parseInt(process.env.TRACKER_INTERVAL_MS, 10) || 60 * 60_000; // 1h
 const DIGEST_CHECK_MS     = 60_000;  // re-check fire-window every minute
@@ -35,8 +35,9 @@ async function maybeFireDigests(now = new Date()) {
   if (local.hour !== REPORT_HOUR) return;
   if (local.minute > FIRE_GUARD_MS / 60_000) return;
 
-  // Daily fires every day; weekly only Sundays; monthly only last-day-of-month.
-  const periods = ['daily', 'weekly', 'monthly'].filter((p) => shouldFireToday(p, now));
+  // daily=every day, weekly=Sun, monthly=last-day, quarterly=last-day Mar/Jun/Sep/Dec,
+  // semiannual=last-day Jun/Dec, annual=Dec 31. shouldFireToday encodes all rules.
+  const periods = ALL_PERIODS.filter((p) => shouldFireToday(p, now));
   for (const period of periods) {
     const dateKey = `${local.year}-${String(local.month).padStart(2, '0')}-${String(local.day).padStart(2, '0')}`;
     const key = `${dateKey}-${period}`;

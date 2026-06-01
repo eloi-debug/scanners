@@ -60,7 +60,14 @@ function median(arr) {
 }
 
 function periodLabel(period) {
-  return ({ daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly' })[period] || period;
+  return ({
+    daily      : 'Daily',
+    weekly     : 'Weekly',
+    monthly    : 'Monthly',
+    quarterly  : 'Quarterly',
+    semiannual : 'Semi-Annual',
+    annual     : 'Annual',
+  })[period] || period;
 }
 
 // ─── Queries ─────────────────────────────────────────────────────────────────

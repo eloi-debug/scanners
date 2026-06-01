@@ -64,9 +64,23 @@ function tzPartsAt(date) {
   };
 }
 
+// Day-count windows (used by both windowFor and the cron schedule docs).
+// Calendar months are uneven; we use clean day counts so the window length
+// is predictable across DST transitions and short months.
+const PERIOD_DAYS = {
+  daily      :   1,
+  weekly     :   7,
+  monthly    :  30,
+  quarterly  :  90,
+  semiannual : 180,
+  annual     : 365,
+};
+
+const ALL_PERIODS = Object.keys(PERIOD_DAYS);
+
 /**
  * Compute the window for the given period, anchored to a fire time.
- * @param {'daily'|'weekly'|'monthly'} period
+ * @param {'daily'|'weekly'|'monthly'|'quarterly'|'semiannual'|'annual'} period
  * @param {Date} fireAt - when the cron fires (typically Date.now() at 4PM local)
  * @returns {{fromIso: string, toIso: string}}
  */
@@ -78,36 +92,41 @@ function windowFor(period, fireAt = new Date()) {
     hour: REPORT_HOUR, minute: 0,
   });
   const toIso = to.toISOString();
-  let fromIso;
-  if (period === 'daily') {
-    fromIso = new Date(to.getTime() - 24 * 3600_000).toISOString();
-  } else if (period === 'weekly') {
-    fromIso = new Date(to.getTime() - 7 * 24 * 3600_000).toISOString();
-  } else if (period === 'monthly') {
-    // Look back ~30 days; for "true monthly" on uneven months, we'd subtract
-    // calendar months instead, but 30d is a clean and predictable window.
-    fromIso = new Date(to.getTime() - 30 * 24 * 3600_000).toISOString();
-  } else {
-    throw new Error(`unknown period: ${period}`);
-  }
+  const days = PERIOD_DAYS[period];
+  if (days == null) throw new Error(`unknown period: ${period}`);
+  const fromIso = new Date(to.getTime() - days * 24 * 3600_000).toISOString();
   return { fromIso, toIso };
 }
 
 /**
- * Should this cron fire today? Used by the runner to skip weekly/monthly
- * crons on days they shouldn't run. (We schedule them all at 4PM but only
- * weekly fires Sundays, monthly fires last-day-of-month.)
+ * Should this cron fire today? Schedule rules:
+ *   daily      — every day
+ *   weekly     — Sundays
+ *   monthly    — last day of every month
+ *   quarterly  — last day of Mar / Jun / Sep / Dec
+ *   semiannual — last day of Jun / Dec
+ *   annual     — last day of Dec (the 31st)
+ *
+ * "Last day of month" is detected by: tomorrow is the 1st in the local TZ.
  */
 function shouldFireToday(period, now = new Date()) {
   const local = tzPartsAt(now);
-  if (period === 'daily') return true;
+  if (period === 'daily')  return true;
   if (period === 'weekly') return local.weekday === 'Sun';
-  if (period === 'monthly') {
-    const tomorrow = new Date(now.getTime() + 24 * 3600_000);
-    const tParts = tzPartsAt(tomorrow);
-    return tParts.day === 1;  // tomorrow is the 1st => today is last day of month
-  }
+
+  const tomorrow = new Date(now.getTime() + 24 * 3600_000);
+  const tParts   = tzPartsAt(tomorrow);
+  const isLastDayOfMonth = tParts.day === 1;
+  if (!isLastDayOfMonth) return false;
+
+  if (period === 'monthly')    return true;
+  if (period === 'quarterly')  return [3, 6, 9, 12].includes(local.month);
+  if (period === 'semiannual') return [6, 12].includes(local.month);
+  if (period === 'annual')     return local.month === 12;
   return false;
 }
 
-module.exports = { windowFor, shouldFireToday, tzPartsAt, REPORT_HOUR, TZ };
+module.exports = {
+  windowFor, shouldFireToday, tzPartsAt,
+  REPORT_HOUR, TZ, ALL_PERIODS, PERIOD_DAYS,
+};
