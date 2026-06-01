@@ -75,7 +75,11 @@ const config = Object.freeze({
     minLiquidityUsd     : floatEnv('BASE_MIN_LIQUIDITY_USD', 8000),
     minVolume5mUsd      : floatEnv('BASE_MIN_VOLUME_5M_USD', 750),
     minTxns5m           : intEnv('BASE_MIN_TXNS_5M', 12),
-    maxAgeMinutes       : intEnv('BASE_MAX_AGE_MINUTES', 20),
+    // 30-min min-age floor (mirrors BSC + Solana scanner). Defers + re-
+    // evaluates pools younger than this so we never alert on 1-min-old
+    // "Bimpson"-class trash. maxAge bumped to 120 to give the floor room.
+    minAgeMinutes       : intEnv('BASE_MIN_AGE_MINUTES', 30),
+    maxAgeMinutes       : intEnv('BASE_MAX_AGE_MINUTES', 120),
     maxTop5HoldersPct   : floatEnv('BASE_MAX_TOP5_HOLDERS_PCT', 40),
     // Hard floor at 0 (every brand-new pool has a fresh deployer at t=0).
     // 3-day floor was killing >90% of pools in the 12h sample. Pipeline

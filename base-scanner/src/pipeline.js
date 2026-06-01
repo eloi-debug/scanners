@@ -171,23 +171,47 @@ class Pipeline {
       this.log.info('reject: age too old', { pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes });
       return;
     }
+    // Min-age floor (mirrors BSC). prepareForWatch already markSeen'd this
+    // pool, so we can't drop-and-rediscover — we DEFER and re-evaluate after
+    // sleeping past the floor. Cap deferral so we never queue past maxAge.
+    if (t.minAgeMinutes != null && enr.ageMinutes !== null && enr.ageMinutes < t.minAgeMinutes) {
+      const waitSec = Math.ceil((t.minAgeMinutes - enr.ageMinutes) * 60);
+      const capSec  = Math.max(0, (t.maxAgeMinutes - enr.ageMinutes) * 60);
+      const sleepSec = Math.min(waitSec, capSec);
+      if (sleepSec <= 0) {
+        this.log.info('reject: age window exhausted', { pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes });
+        return;
+      }
+      this.log.info('defer: under min-age floor — will re-evaluate', {
+        pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes,
+        floor: t.minAgeMinutes, sleepSec,
+      });
+      setTimeout(() => {
+        this._evaluate(payload).catch((err) => {
+          this.log.error('deferred evaluation failed', { pool, error: err.message });
+        });
+      }, sleepSec * 1000).unref();
+      return;
+    }
     if (!(enr.liquidityUsd >= t.minLiquidityUsd)) {
       this.log.info('reject: liq below floor', { pool, symbol: enr.symbol, liquidityUsd: enr.liquidityUsd });
       return;
     }
 
-    // volume5mUsd and txns5m may be null when the recent-blocks sample
-    // saw zero Swap events. Treat null as unknown+flagged rather than 0.
-    // This mirrors BSC's `lp-unknown` pattern (commit ee4844b).
+    // volume5mUsd / txns5m null = no recent Swap events in our sample window.
+    // Past the 30-min min-age floor, a legit project ALWAYS has measurable
+    // volume — null here means dead pool. Hard reject (was soft flag pre-
+    // 2026-06-01; that escape hatch let trash like Bimpson alert at 1m old).
     if (enr.volume5mUsd === null) {
-      flags.push('vol-unknown');
-      this.log.info('warn: no recent swap sample — flagging vol-unknown', { pool, symbol: enr.symbol });
+      this.log.info('reject: vol unknown (post min-age, dead pool)', { pool, symbol: enr.symbol });
+      return;
     } else if (!(enr.volume5mUsd >= t.minVolume5mUsd)) {
       this.log.info('reject: vol below floor', { pool, symbol: enr.symbol, volume5mUsd: enr.volume5mUsd });
       return;
     }
     if (enr.txns5m === null) {
-      flags.push('tx-unknown');
+      this.log.info('reject: txns unknown (post min-age, dead pool)', { pool, symbol: enr.symbol });
+      return;
     } else if (!(enr.txns5m >= t.minTxns5m)) {
       this.log.info('reject: txns below floor', { pool, symbol: enr.symbol, txns5m: enr.txns5m });
       return;
