@@ -52,6 +52,42 @@ function fmtPct(v) {
   return `${sign}${n.toFixed(1)}%`;
 }
 
+// DexScreener chain slugs — all our chain keys map 1:1 to dexscreener URL paths.
+// Exposed as a map so adding a future chain only requires one line.
+const DEX_SLUG = {
+  solana     : 'solana',
+  base       : 'base',
+  bsc        : 'bsc',
+  ethereum   : 'ethereum',
+  ton        : 'ton',
+  tron       : 'tron',
+  hyperliquid: 'hyperliquid',
+};
+
+/**
+ * Build a short DexScreener link for an alert row.
+ * Prefers pair_address (more precise — opens straight to the pool chart),
+ * falls back to token_address. Returns null when no address is available
+ * so callers can omit the link entirely.
+ */
+function dexLink(alert) {
+  const slug = DEX_SLUG[alert.chain];
+  const addr = alert.pair_address || alert.token_address;
+  if (!slug || !addr) return null;
+  return `https://dexscreener.com/${slug}/${addr}`;
+}
+
+/**
+ * Markdown-format a token row with optional DEX link.
+ * Produces "⚙️ *SYM* ([DEX](url))" — DEX is short and never wraps awkwardly.
+ */
+function tokenTag(alert) {
+  const e   = CHAIN_EMOJI[alert.chain] || '⚙️';
+  const sym = escapeMd(alert.symbol || '?');
+  const url = dexLink(alert);
+  return url ? `${e} *${sym}* ([DEX](${url}))` : `${e} *${sym}*`;
+}
+
 function median(arr) {
   if (!arr.length) return null;
   const s = [...arr].sort((a, b) => a - b);
@@ -178,11 +214,7 @@ function sectionBestWorst(alerts) {
   const top5    = sorted.slice(0, 5);
   const bottom5 = sorted.slice(-5).reverse();
 
-  const fmtRow = (a) => {
-    const e = CHAIN_EMOJI[a.chain] || '⚙️';
-    const sym = escapeMd(a.symbol || '?');
-    return ` • ${e} *${sym}* — ${a.risk_score}/100`;
-  };
+  const fmtRow = (a) => ` • ${tokenTag(a)} — ${a.risk_score}/100`;
   const lines = [
     `🏆 *Best by score*`,
     ...top5.map(fmtRow),
@@ -213,8 +245,7 @@ function sectionPerformance(db, alerts) {
   const med = median(pcts);
   const fmtTok = (row) => {
     if (!row) return 'N/A';
-    const e = CHAIN_EMOJI[row.a.chain] || '⚙️';
-    return `${e} *${escapeMd(row.a.symbol || '?')}* ${fmtPct(row.p)}`;
+    return `${tokenTag(row.a)} ${fmtPct(row.p)}`;
   };
   return [
     `📉 *Performance retrospective*`,
@@ -245,11 +276,7 @@ function sectionSurvivors(db, alerts) {
   }
   survivors.sort((x, y) => (y.pct ?? 0) - (x.pct ?? 0));
   const top = survivors.slice(0, 10);
-  const fmtRow = (s) => {
-    const e = CHAIN_EMOJI[s.a.chain] || '⚙️';
-    const sym = escapeMd(s.a.symbol || '?');
-    return ` • ${e} *${sym}* — ${fmtPct(s.pct)} (score ${s.a.risk_score}/100)`;
-  };
+  const fmtRow = (s) => ` • ${tokenTag(s.a)} — ${fmtPct(s.pct)} (score ${s.a.risk_score}/100)`;
   return [
     `🛡️ *Survivors* — ${survivors.length} of ${alerts.length} (>entry, 6h+ post-alert)`,
     ...top.map(fmtRow),
