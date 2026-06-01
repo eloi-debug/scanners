@@ -84,10 +84,20 @@ const config = Object.freeze({
   // Thresholds (brief — exact, do not change)
   thresholds: Object.freeze({
     minLiquidityUsd    : floatEnv('MIN_LIQUIDITY_USD',      8000),
-    maxAgeMinutes      : intEnv  ('MAX_TOKEN_AGE_MINUTES',    60),
+    // Min-age floor (mirrors BSC/Base/Solana defer pattern). Pools younger
+    // than this are deferred and re-evaluated past the floor. Kills the
+    // Lobstar-class 13s-old / $0-vol / 1-holder garbage that was leaking
+    // into ALPHA when only liq+age+top10 were checked.
+    minAgeMinutes      : intEnv  ('ETH_MIN_AGE_MINUTES',      30),
+    maxAgeMinutes      : intEnv  ('MAX_TOKEN_AGE_MINUTES',   120),
     maxTop5HolderPct   : floatEnv('MAX_TOP5_HOLDER_PCT',      40),
     maxTop10HolderPct  : floatEnv('MAX_TOP10_HOLDER_PCT',     50),
     maxDevSharePct     : floatEnv('MAX_DEV_SHARE_PCT',        10),
+    // Liquidity-without-activity is the Lobstar tell. Require a minimum
+    // 1h DexScreener volume + txn count + holders before promoting to ALPHA.
+    minVolumeH1Usd     : floatEnv('ETH_MIN_VOLUME_H1_USD',   500),
+    minTxnsH1          : intEnv  ('ETH_MIN_TXNS_H1',           5),
+    minHolders         : intEnv  ('ETH_MIN_HOLDERS',          10),
   }),
 
   // Polling / chunking (ETH-specific — Alchemy free tier caps eth_getLogs

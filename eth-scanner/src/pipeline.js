@@ -178,30 +178,100 @@ class Pipeline {
     // Compute display flags from the merged data.
     full.flags = computeFlags(full, this.config.thresholds);
 
+    // Unified riskScore (0-100). The digest recorder normalises through the
+    // unified branch when typeof riskScore === 'number' (without this it
+    // falls into the solscanner shape and stores chain='solana').
+    // shared/scoring.js was built for a 5-min vol sample; ETH only has h1,
+    // so divide by 12 as a reasonable proxy.
+    const scoring = calculateScore({
+      liquidityUsd: full.liquidityUsd,
+      volume5mUsd : Number.isFinite(full.volumeH1) ? full.volumeH1 / 12 : 0,
+      deployer    : undefined, // ETH path doesn't analyse deployer (neutral 12/25)
+      holders     : {
+        count    : full.holders,
+        topNShare: full.top10HolderPct != null ? full.top10HolderPct / 100 : null,
+      },
+    });
+    full.riskScore = scoring.riskScore;
+    full.subScores = scoring.subScores;
+    full.reasons   = scoring.reasons;
+
     // FIREHOSE — ALWAYS, with full data.
-    full.tier = 'firehose';
+    full.tier  = 'firehose';
+    full.chain = 'ethereum';
     this.firehoseCount += 1;
+    recordAlert(full); // digest record — firehose tier
     await sendAlert(this.config.firehoseChatId, full, { botToken: this.config.telegramBotToken });
     this.log.info('FIREHOSE dispatched', {
       symbol: full.symbol, liq: full.liquidityUsd, age: full.ageSeconds, pool: full.pairAddress,
     });
 
-    // ─── Threshold check → ALPHA ──────────────────────────────────────────────
+    // ─── Alpha promotion (defer-and-recheck if under min-age floor) ────────
+    this._evaluateAlpha(payload, full);
+  }
+
+  /**
+   * Alpha-tier gate. Separated from _continueAfterDex so deferred re-checks
+   * (when a pool is still under the min-age floor) don't re-fire FIREHOSE.
+   */
+  async _evaluateAlpha(payload, full) {
     const t = this.config.thresholds;
-    const liqOk  = Number.isFinite(full.liquidityUsd) && full.liquidityUsd >= t.minLiquidityUsd;
-    const ageOk  = Number.isFinite(full.ageMinutes)   && full.ageMinutes  <= t.maxAgeMinutes;
 
-    // Prefer Moralis top10 (real data) over on-chain top5 proxy.
+    // 1. Min-age defer (mirrors BSC/Base/Solana). Pool was already markSeen'd
+    //    in onPool(), so we can't drop-and-rediscover — setTimeout the recheck.
+    if (t.minAgeMinutes != null && Number.isFinite(full.ageMinutes) && full.ageMinutes < t.minAgeMinutes) {
+      const waitSec = Math.ceil((t.minAgeMinutes - full.ageMinutes) * 60);
+      const capSec  = Math.max(0, (t.maxAgeMinutes - full.ageMinutes) * 60);
+      const sleepSec = Math.min(waitSec, capSec);
+      if (sleepSec <= 0) {
+        this.log.info('alpha: age window exhausted', {
+          symbol: full.symbol, ageMin: full.ageMinutes, pool: full.pairAddress,
+        });
+        return;
+      }
+      this.log.info('alpha: defer under min-age floor — will re-evaluate', {
+        symbol: full.symbol, ageMin: full.ageMinutes, floor: t.minAgeMinutes, sleepSec,
+      });
+      setTimeout(() => {
+        // Bump age by elapsed sleep. We don't re-fetch DexScreener here;
+        // the volume/holder gates check the values we already have. A
+        // future improvement would re-enrich here for real-time data.
+        const aged = { ...full, ageMinutes: full.ageMinutes + sleepSec / 60 };
+        this._evaluateAlpha(payload, aged).catch((err) => {
+          this.log.error('deferred alpha evaluation failed', { pool: full.pairAddress, error: err.message });
+        });
+      }, sleepSec * 1000).unref();
+      return;
+    }
+
+    // 2. Hard gates.
+    const liqOk = Number.isFinite(full.liquidityUsd) && full.liquidityUsd >= t.minLiquidityUsd;
+    const ageOk = Number.isFinite(full.ageMinutes)   && full.ageMinutes  <= t.maxAgeMinutes;
+
+    // Volume gate (1h). null = no DexScreener data = reject (matches Base hardening).
+    const volOk = Number.isFinite(full.volumeH1) && full.volumeH1 >= t.minVolumeH1Usd;
+
+    // Txn gate (1h, buys + sells). Null = unknown = reject.
+    const txTotal = (Number.isFinite(full.txnsH1Buys)  ? full.txnsH1Buys  : 0)
+                  + (Number.isFinite(full.txnsH1Sells) ? full.txnsH1Sells : 0);
+    const txOk  = txTotal >= t.minTxnsH1;
+
+    // Holder gate. null = unknown = reject (was the "unknown OK" escape hatch).
+    const holdersOk = Number.isFinite(full.holders) && full.holders >= t.minHolders;
+
+    // Top10 concentration. null Moralis result now also rejects (no escape hatch).
     const effectiveTopPct = full.top10HolderPct ?? full.top5HolderPct;
-    const topOk = (effectiveTopPct == null) || (effectiveTopPct < t.maxTop10HolderPct);
+    const topOk = Number.isFinite(effectiveTopPct) && effectiveTopPct < t.maxTop10HolderPct;
 
-    if (!(liqOk && ageOk && topOk)) {
+    if (!(liqOk && ageOk && volOk && txOk && holdersOk && topOk)) {
       this.log.info('below alpha thresholds → firehose only', {
         symbol    : full.symbol,
-        liqOk, ageOk, topOk,
+        liqOk, ageOk, volOk, txOk, holdersOk, topOk,
         liq       : full.liquidityUsd,
         ageMin    : full.ageMinutes,
-        top5Proxy : full.top5HolderPct,
+        volH1     : full.volumeH1,
+        txH1Total : txTotal,
+        holders   : full.holders,
         top10Real : full.top10HolderPct,
         effective : effectiveTopPct,
       });
@@ -210,17 +280,21 @@ class Pipeline {
 
     const alpha = { ...full, tier: 'alpha' };
     this.alertCount += 1;
+    recordAlert(alpha); // digest record — alpha tier
     await sendAlert(this.config.alphaChatId, alpha, { botToken: this.config.telegramBotToken });
     this.log.info('PASS → ALPHA dispatched', {
       symbol   : alpha.symbol,
       liq      : alpha.liquidityUsd,
       ageMin   : alpha.ageMinutes,
-      top5Proxy: alpha.top5HolderPct,
+      volH1    : alpha.volumeH1,
+      txH1     : txTotal,
+      holders  : alpha.holders,
       top10Real: alpha.top10HolderPct,
       dev      : alpha.devSharePct,
       pool     : alpha.pairAddress,
     });
   }
+
 
   // ─── Merge on-chain enrichment + DexScreener + Moralis into full payload ──────
   _buildPayload(enr, dex, holderStats) {

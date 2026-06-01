@@ -21,6 +21,7 @@ const CHAIN_EMOJI = {
   hyperliquid: '⚫',
   ton   : '💎',
   tron  : '🔴',
+  ethereum: '🔷',
 };
 
 const VA_EMOJI = {
