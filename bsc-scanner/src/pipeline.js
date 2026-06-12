@@ -167,10 +167,19 @@ class Pipeline {
         this.log.info('reject: age window exhausted', { pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes });
         return;
       }
-      this.log.info('defer: under min-age floor — will re-evaluate', {
+      this.log.info('defer: under min-age floor — provisional + re-evaluate', {
         pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes,
         floor: t.minAgeMinutes, sleepSec,
       });
+      // B2/F1: fast safety-gated provisional alert now, instead of staying
+      // silent for the whole min-age floor. enr already carries GoPlus
+      // security (DexScreener path), so the provisional pass reuses it.
+      if (!payload._provisionalSent) {
+        payload._provisionalSent = true;
+        this._provisional(payload, enr, deployerPromise).catch((err) => {
+          this.log.error('provisional alert failed', { pool, error: err.message });
+        });
+      }
       setTimeout(() => {
         this._evaluate(payload).catch((err) => {
           this.log.error('deferred evaluation failed', { pool, error: err.message });
@@ -321,6 +330,9 @@ class Pipeline {
       riskScore    : scoring.riskScore,
       subScores    : scoring.subScores,
       reasons      : scoring.reasons,
+      // B2/F1: confirmation pass — the only phase allowed into the
+      // high-conviction master feed.
+      phase        : 'confirmed',
       flags        : [variant, ...flags],
       links        : {
         dexscreener: enr.links.dexscreener,
@@ -347,6 +359,97 @@ class Pipeline {
       lpLockedPct  : sec.lpLockedPct?.toFixed(2),
       top10Pct     : sec.topNHoldersPct?.toFixed(2),
       pool,
+    });
+    await this.dispatch(alert);
+  }
+
+  // ─── Provisional (pre-min-age) alert ───────────────────────────────────
+  // B2/F1: a fast "🟡 fresh" alert sent while the pool is still under the
+  // min-age floor, reusing the enrichment already in hand. Applies only the
+  // rug-suppression gates that matter at t≈0 (liquidity floor, GoPlus
+  // honeypot/sell-tax, deployer rug history). Always flagged `provisional`,
+  // so highConviction.js keeps it out of the master feed. Never throws.
+  async _provisional(payload, enr, deployerPromise) {
+    const { pool, tokenAddress, variant } = payload;
+    const t = this.config.thresholds;
+
+    if (!(enr.liquidityUsd >= t.minLiquidityUsd)) {
+      this.log.info('provisional skip: liq below floor', { pool, symbol: enr.symbol });
+      return;
+    }
+
+    const sec = enr.security || {};
+    // No GoPlus data on a brand-new pool → can't clear honeypot risk; don't
+    // gamble a provisional ping on an unverified fresh token.
+    if (sec.error) {
+      this.log.info('provisional skip: safety unverified', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+    if (sec.isHoneypot === true) {
+      this.log.info('provisional skip: honeypot', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+    const sellTaxPct = sec.sellTax != null ? sec.sellTax * 100 : null;
+    if (sellTaxPct !== null && sellTaxPct > t.maxSellTaxPct) {
+      this.log.info('provisional skip: sell tax too high', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+
+    const deployer = await deployerPromise;
+    if (deployer.hasRugHistory) {
+      this.log.info('provisional skip: deployer rug history', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+
+    const flags = ['provisional', `fresh <${t.minAgeMinutes}m`];
+    if (sellTaxPct !== null && sellTaxPct > 5) flags.push(`sell tax ${sellTaxPct.toFixed(1)}%`);
+    if (sec.isMintable === true) flags.push('mintable');
+    if (deployer.outage) flags.push('deployer-unverified');
+
+    const scoring = calculateScore({
+      liquidityUsd: enr.liquidityUsd,
+      volume5mUsd : enr.volume5mUsd,
+      deployer,
+      holders     : {
+        count     : null,
+        topNShare : sec.topNHoldersPct != null ? sec.topNHoldersPct / 100 : null,
+      },
+      tiers       : this.config.tiers,
+    });
+
+    const alert = {
+      chain        : 'bsc',
+      tokenAddress,
+      pairAddress  : pool,
+      symbol       : enr.symbol || tokenAddress.slice(0, 8),
+      name         : enr.name   || enr.symbol || 'Unknown',
+      ageMinutes   : Number.isFinite(enr.ageMinutes) ? enr.ageMinutes : 0,
+      liquidityUsd : enr.liquidityUsd,
+      priceUsd     : Number.isFinite(enr.priceUsd) && enr.priceUsd > 0 ? enr.priceUsd : null,
+      volume5mUsd  : enr.volume5mUsd,
+      txns5m       : Math.trunc(enr.txns5m),
+      holderCount  : null,
+      riskScore    : scoring.riskScore,
+      subScores    : scoring.subScores,
+      reasons      : scoring.reasons,
+      phase        : 'provisional',
+      flags        : [variant, ...flags],
+      links        : {
+        dexscreener: enr.links.dexscreener,
+        explorer   : enr.links.explorer || `https://bscscan.com/token/${tokenAddress}`,
+        chart      : enr.links.chart    || enr.links.dexscreener,
+      },
+      detectedAt   : new Date().toISOString(),
+    };
+
+    const { valid, errors } = validateAlert(alert);
+    if (!valid) {
+      this.log.error('provisional alert failed schema validation', { errors, pool, tokenAddress });
+      return;
+    }
+
+    this.log.info('PROVISIONAL → dispatching', {
+      symbol: alert.symbol, riskScore: alert.riskScore, ageMinutes: alert.ageMinutes, pool,
     });
     await this.dispatch(alert);
   }
