@@ -8,9 +8,10 @@
  *   2. `pending`  — pools we are waiting to evaluate after the 90s delay
  *
  * Storage uses a single JSON file, atomic write (tmp + rename), with an
- * in-memory cache that is flushed every `FLUSH_INTERVAL_MS` and on every
- * `markSeen` call. Periodic prune removes entries older than the cooldown
- * window so the file does not grow forever.
+ * in-memory cache that is flushed every `FLUSH_INTERVAL_MS` (and on stop()).
+ * Writes are debounced off the hot path — markSeen only sets a dirty flag.
+ * Periodic prune removes entries older than the cooldown window so the file
+ * does not grow forever.
  *
  * Why JSON, not SQLite? Phase 0 brief: "No Redis day one. Use local JSON file
  * or SQLite." JSON is the lighter option for the volumes we expect (a few
@@ -80,9 +81,12 @@ class Storage {
   }
 
   markSeen(key) {
+    // Hot path: only mark dirty. Persistence is debounced — the
+    // FLUSH_INTERVAL_MS timer (and stop()) write to disk. Previously this
+    // did a synchronous writeFileSync on every event, blocking the listener
+    // under PoolCreated bursts.
     this.state.seen[key] = Date.now();
     this.dirty = true;
-    this._flushIfDirty();
   }
 
   // ─── pending ─────────────────────────────────────────────────────────────
