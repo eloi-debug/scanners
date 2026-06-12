@@ -24,6 +24,7 @@
  */
 
 const { createLogger } = require('../../shared/logger');
+const { alchemyRpc: governedAlchemyRpc } = require('../../shared/rpc');
 
 const log = createLogger('enricher');
 
@@ -87,17 +88,19 @@ async function fetchDexScreenerPair(pairAddress) {
 
 // ─── Alchemy holder derivation ──────────────────────────────────────────────
 
+// Route through the shared CU governor (shared/rpc.js) so these calls draw
+// from the same per-chain budget as the rest of the scanner instead of
+// hitting Alchemy ungoverned. Preserves the {ok}/{error} never-throw contract.
 async function alchemyRpc(apiKey, method, params) {
   const url = `https://base-mainnet.g.alchemy.com/v2/${apiKey}`;
-  const body = { jsonrpc: '2.0', id: 1, method, params };
-  const res = await fetchJson(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  }, ALCHEMY_TIMEOUT_MS);
-  if (res.error) return { error: res.error };
-  if (res.ok && res.ok.error) return { error: res.ok.error.message || JSON.stringify(res.ok.error) };
-  return { ok: res.ok?.result };
+  try {
+    const result = await governedAlchemyRpc({
+      url, chain: 'base', method, params, timeoutMs: ALCHEMY_TIMEOUT_MS,
+    });
+    return { ok: result };
+  } catch (err) {
+    return { error: err.message };
+  }
 }
 
 /**
