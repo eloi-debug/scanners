@@ -205,15 +205,45 @@ class Pipeline {
     if (enr.volume5mUsd === null) {
       this.log.info('reject: vol unknown (post min-age, dead pool)', { pool, symbol: enr.symbol });
       return;
-    } else if (!(enr.volume5mUsd >= t.minVolume5mUsd)) {
-      this.log.info('reject: vol below floor', { pool, symbol: enr.symbol, volume5mUsd: enr.volume5mUsd });
-      return;
     }
     if (enr.txns5m === null) {
       this.log.info('reject: txns unknown (post min-age, dead pool)', { pool, symbol: enr.symbol });
       return;
-    } else if (!(enr.txns5m >= t.minTxns5m)) {
-      this.log.info('reject: txns below floor', { pool, symbol: enr.symbol, txns5m: enr.txns5m });
+    }
+
+    // The on-chain enricher only samples a short window of Swap logs (~20s,
+    // enr.volumeWindowSec) — NOT a true 5 minutes. Gating the 5-min floor
+    // against a 20s sample understated volume ~15× and silently dropped legit
+    // pools (F7). Normalize the sample to a 5-min estimate before gating.
+    const windowSec = Number.isFinite(enr.volumeWindowSec) && enr.volumeWindowSec > 0
+      ? enr.volumeWindowSec : 300;
+    const scaleTo5m = 300 / windowSec;
+    const vol5mEst  = enr.volume5mUsd * scaleTo5m;
+    const txns5mEst = enr.txns5m * scaleTo5m;
+    // Minimum-sample guard: extrapolating from one or two swaps is too noisy
+    // to trust. Require at least MIN_SAMPLE_TXNS observed swaps in the window
+    // before we believe the estimate; flag short windows so the reader knows
+    // the 5m figures are estimated, not measured.
+    const MIN_SAMPLE_TXNS = 3;
+    if (windowSec < 300) {
+      if (enr.txns5m < MIN_SAMPLE_TXNS) {
+        this.log.info('reject: volume sample too thin to extrapolate', {
+          pool, symbol: enr.symbol, sampleTxns: enr.txns5m, windowSec,
+        });
+        return;
+      }
+      flags.push(`vol-est ${windowSec}s→5m`);
+    }
+    if (!(vol5mEst >= t.minVolume5mUsd)) {
+      this.log.info('reject: vol below floor (5m est)', {
+        pool, symbol: enr.symbol, vol5mEst: Math.round(vol5mEst), sampleUsd: enr.volume5mUsd, windowSec,
+      });
+      return;
+    }
+    if (!(txns5mEst >= t.minTxns5m)) {
+      this.log.info('reject: txns below floor (5m est)', {
+        pool, symbol: enr.symbol, txns5mEst: Math.round(txns5mEst), sampleTxns: enr.txns5m, windowSec,
+      });
       return;
     }
 
@@ -285,6 +315,10 @@ class Pipeline {
       // For scoring purposes, treat unknown volume as 0 so the volume axis
       // contributes nothing. Threshold gate is already handled above.
       volume5mUsd : enr.volume5mUsd == null ? 0 : enr.volume5mUsd,
+      // Normalize the short on-chain sample window to a 5-min estimate inside
+      // the scorer (mirrors the gate above) so the volume axis isn't graded as
+      // if a ~20s sample were a full 5 minutes.
+      volumeWindowSec : enr.volumeWindowSec,
       deployer,
       holders     : { count: holderCount, topNShare: enr.holders.topNShare },
       tiers       : this.config.tiers,

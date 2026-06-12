@@ -63,18 +63,28 @@ function scoreLiquidity(liquidityUsd, ladder) {
 
 /**
  * Volume/liquidity ratio sub-score (0..25).
+ *
+ * The bands are defined over a 5-minute volume window. Some chains can only
+ * sample a shorter window cheaply (e.g. the Base on-chain enricher reads ~20s
+ * of Swap logs). Pass `windowSec` so the sample is normalized to a 5-min
+ * estimate before computing the ratio — otherwise a 20s sample is graded as
+ * if it were 5 minutes and lands ~15× too low. `windowSec` defaults to 300
+ * (no scaling) to preserve behavior for chains that already report 5m volume.
  */
-function scoreVolumeRatio(volume5mUsd, liquidityUsd, bands) {
+function scoreVolumeRatio(volume5mUsd, liquidityUsd, bands, windowSec = 300) {
   if (!Number.isFinite(volume5mUsd) || !Number.isFinite(liquidityUsd) || liquidityUsd <= 0) {
     return { score: 0, reason: 'volume or liquidity unknown' };
   }
-  const ratio = volume5mUsd / liquidityUsd;
+  const w = Number.isFinite(windowSec) && windowSec > 0 ? windowSec : 300;
+  const vol5m = w === 300 ? volume5mUsd : volume5mUsd * (300 / w);
+  const ratio = vol5m / liquidityUsd;
+  const note = w === 300 ? '' : ` [~5m est from ${w}s sample]`;
   for (const band of bands) {
     if (ratio >= band.min && ratio < band.max) {
-      return { score: band.points, reason: `${band.reason} (ratio ${ratio.toFixed(2)})` };
+      return { score: band.points, reason: `${band.reason} (ratio ${ratio.toFixed(2)})${note}` };
     }
   }
-  return { score: 0, reason: `5m vol/liq ratio out of band (${ratio.toFixed(2)})` };
+  return { score: 0, reason: `5m vol/liq ratio out of band (${ratio.toFixed(2)})${note}` };
 }
 
 /**
@@ -126,6 +136,8 @@ function scoreHolders(holderData, topN, rules) {
  * @param {object} rawData
  * @param {number}  rawData.liquidityUsd
  * @param {number}  rawData.volume5mUsd
+ * @param {number}  [rawData.volumeWindowSec] - actual sample window in seconds
+ *                  (default 300). Volume is normalized to 5 min for scoring.
  * @param {object}  rawData.deployer       - { score: 0..25 } from analyzeDeployer
  * @param {object}  rawData.holders        - { count: number|null, topNShare: number|null }
  * @param {object}  [rawData.tiers]        - chain-specific overrides for DEFAULT_TIERS
@@ -137,7 +149,8 @@ function calculateScore(rawData) {
   const topN = tiers.topNHolders ?? DEFAULT_TIERS.topNHolders;
 
   const liq = scoreLiquidity(rawData.liquidityUsd, tiers.liquidityLadder);
-  const vol = scoreVolumeRatio(rawData.volume5mUsd, rawData.liquidityUsd, tiers.volumeRatioBands);
+  const vol = scoreVolumeRatio(
+    rawData.volume5mUsd, rawData.liquidityUsd, tiers.volumeRatioBands, rawData.volumeWindowSec);
   const dep = (rawData.deployer && Number.isFinite(rawData.deployer.score))
     ? { score: Math.max(0, Math.min(25, rawData.deployer.score)), reason: deployerReason(rawData.deployer) }
     : { score: 12, reason: 'deployer info unavailable (neutral)' };
