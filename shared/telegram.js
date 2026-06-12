@@ -44,13 +44,19 @@ const CHAIN_LABEL = {
 // one token, but the structure keeps things correct if the same shared module
 // were ever used by a multi-bot orchestrator.
 
-const queues = new Map(); // botToken -> { chain: Promise<void>, lastSentAt: number }
+const queues = new Map(); // queueId -> { chain: Promise<void>, lastSentAt: number }
 
-function getQueue(botToken) {
-  let q = queues.get(botToken);
+// Queue identity is botToken plus an optional queueKey. A distinct queueKey
+// gives a logically separate FIFO + throttle window — used so the
+// high-conviction master feed isn't stuck behind a backlog of per-chain
+// alerts (F6). Telegram's limits are per-chat, so two queues to two different
+// chats stay within bounds.
+function getQueue(botToken, queueKey) {
+  const id = queueKey ? `${botToken}:${queueKey}` : botToken;
+  let q = queues.get(id);
   if (!q) {
     q = { chain: Promise.resolve(), lastSentAt: 0 };
-    queues.set(botToken, q);
+    queues.set(id, q);
   }
   return q;
 }
@@ -215,6 +221,8 @@ async function postMessage(botToken, chatId, text, opts = {}) {
  * @param {object} [opts]
  * @param {string} [opts.botToken] - override env TELEGRAM_BOT_TOKEN
  * @param {number} [opts.throttleMs] - override default throttle
+ * @param {string} [opts.queueKey] - separate FIFO/throttle window (e.g. the
+ *                 high-conviction master feed). Defaults to the shared queue.
  * @returns {Promise<{ok:boolean, error?:string, skipped?:boolean, messageId?:number}>}
  */
 async function sendAlert(chatId, alert, opts = {}) {
@@ -248,8 +256,8 @@ async function sendAlert(chatId, alert, opts = {}) {
     return { ok: true, skipped: true };
   }
 
-  // Throttled FIFO send per bot.
-  const q = getQueue(botToken);
+  // Throttled FIFO send per bot (optionally per queueKey).
+  const q = getQueue(botToken, opts.queueKey);
   const job = q.chain.then(async () => {
     const elapsed = Date.now() - q.lastSentAt;
     if (elapsed < throttleMs) await sleep(throttleMs - elapsed);

@@ -51,14 +51,23 @@ function createDispatcher(opts) {
 
   return async function dispatch(alert) {
     const out = {};
-    out.chain = await sendAlert(chainChatId, alert, { botToken });
+    const isHighConviction =
+      masterChatId && Number.isFinite(alert.riskScore) && alert.riskScore >= threshold;
 
-    if (masterChatId && Number.isFinite(alert.riskScore) && alert.riskScore >= threshold) {
+    // High-conviction copy goes out FIRST and on its OWN throttle queue so a
+    // backlog of routine per-chain alerts can never delay the "pay attention
+    // now" master feed (F6). The two sends target different chats, so running
+    // them on independent queues stays within Telegram's per-chat limits.
+    if (isHighConviction) {
       log.info('forwarding to high-conviction feed', {
         chain: alert.chain, symbol: alert.symbol, score: alert.riskScore, threshold,
       });
-      out.master = await sendAlert(masterChatId, alert, { botToken });
+      out.master = await sendAlert(masterChatId, alert, {
+        botToken, queueKey: 'high-conviction',
+      });
     }
+
+    out.chain = await sendAlert(chainChatId, alert, { botToken });
     return out;
   };
 }
