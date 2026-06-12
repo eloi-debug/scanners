@@ -283,6 +283,9 @@ class Pipeline {
       name         : enr.name   || enr.symbol || 'Unknown',
       ageMinutes   : Number.isFinite(enr.ageMinutes) ? enr.ageMinutes : 0,
       liquidityUsd : enr.liquidityUsd,
+      // Entry price at alert time, consumed by the digest recorder so the
+      // daily report can compute true-since-alert performance.
+      priceUsd     : Number.isFinite(enr.priceUsd) && enr.priceUsd > 0 ? enr.priceUsd : null,
       // Null vol/tx need to be serialised as 0 for the alert schema.
       volume5mUsd  : enr.volume5mUsd == null ? 0 : enr.volume5mUsd,
       txns5m       : enr.txns5m     == null ? 0 : Math.trunc(enr.txns5m),
