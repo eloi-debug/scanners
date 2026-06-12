@@ -266,6 +266,10 @@ class Pipeline {
     if (deployer.ageDays !== null && deployer.ageDays < 7) {
       flags.push(`deployer-fresh ${deployer.ageDays}d`);
     }
+    // Provider outage: both Alchemy and Ankr failed, so the deployer axis is
+    // unverified (neutral 12/25). Surface it so the reader doesn't mistake the
+    // neutral score for a clean check.
+    if (deployer.outage) flags.push('deployer-unverified');
 
     // ─── Score ───────────────────────────────────────────────────────────
     const holderCount = Number.isInteger(enr.holders.count) ? enr.holders.count : null;
