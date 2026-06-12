@@ -55,8 +55,17 @@ async function main() {
   });
   storage.load();
 
-  // 2. Heartbeat
-  heartbeat = new Heartbeat({ filePath: config.paths.heartbeat, chain: config.chain });
+  // 2. Heartbeat. The liveness closure reads the module-scoped `listener`,
+  // which is created later (step 6) — that's fine because the closure is only
+  // invoked on each _tick(), long after startup wiring completes. This lets
+  // the heartbeat surface pipeline liveness (connected / lastEventTs) so
+  // monitor.js can distinguish "process alive but feed dead" from a real
+  // outage (B5/F3).
+  heartbeat = new Heartbeat({
+    filePath: config.paths.heartbeat,
+    chain   : config.chain,
+    liveness: () => (listener ? listener.liveness() : {}),
+  });
   heartbeat.start();
 
   // 3. Dispatcher (telegram) — wrapped so the digest recorder logs every

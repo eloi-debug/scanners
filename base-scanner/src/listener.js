@@ -59,6 +59,21 @@ class BaseListener extends EventEmitter {
     this.pongTimer     = null;
     // Highest block we've processed a log from — the backfill cursor (B4/F2).
     this.lastBlockSeen = null;
+    // Liveness signals for the heartbeat (B5/F3). lastEventTs advances on every
+    // processed log; connected/lastConnectedTs track socket state so the
+    // monitor can tell "process alive but feed dead" from a real outage.
+    this.lastEventTs     = null;
+    this.lastConnectedTs = null;
+  }
+
+  // Snapshot consumed by heartbeat._tick() so monitor.js sees pipeline (not
+  // just process) liveness.
+  liveness() {
+    return {
+      connected       : this.connected,
+      lastEventTs     : this.lastEventTs,
+      lastConnectedTs : this.lastConnectedTs,
+    };
   }
 
   // (address, topic0, variant) tuples for backfill — one per factory sub.
@@ -111,6 +126,7 @@ class BaseListener extends EventEmitter {
 
     this.ws.on('open', () => {
       this.connected = true;
+      this.lastConnectedTs = Date.now();
       this.reconnectMs = RECONNECT_INITIAL_MS;
       this.log.info('connected — subscribing to factories');
       this._subscribeAll();
@@ -237,6 +253,7 @@ class BaseListener extends EventEmitter {
           (this.lastBlockSeen == null || blockNumber > this.lastBlockSeen)) {
         this.lastBlockSeen = blockNumber;
       }
+      this.lastEventTs = Date.now(); // pipeline-liveness signal (B5/F3)
       this.emit('pool', {
         ...parsed,
         variant       : sub.variant,

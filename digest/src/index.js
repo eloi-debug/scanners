@@ -14,6 +14,8 @@
 
 require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
 
+const fs   = require('fs');
+const path = require('path');
 const { getDb } = require('./db');
 const { runOnce: trackerOnce } = require('./tracker');
 const { buildDigest } = require('./builder');
@@ -23,6 +25,10 @@ const { windowFor, shouldFireToday, tzPartsAt, REPORT_HOUR, ALL_PERIODS } = requ
 const TRACKER_INTERVAL_MS = parseInt(process.env.TRACKER_INTERVAL_MS, 10) || 60 * 60_000; // 1h
 const DIGEST_CHECK_MS     = 60_000;  // re-check fire-window every minute
 const FIRE_GUARD_MS       = 5 * 60_000;  // ±5m window around the report time
+// B5/F15: the digest daemon is alert-producing but was invisible to monitor.js.
+// Write a liveness file (digest/.heartbeat) the monitor now watches.
+const HEARTBEAT_PATH      = path.join(__dirname, '..', '.heartbeat');
+const HEARTBEAT_MS        = 30_000;
 
 const log = (...args) => console.log('[digest:daemon]', ...args);
 const warn = (...args) => console.warn('[digest:daemon]', ...args);
@@ -77,11 +83,29 @@ async function digestLoop() {
   }
 }
 
+function writeHeartbeat() {
+  try {
+    const mem = process.memoryUsage();
+    fs.writeFileSync(HEARTBEAT_PATH, JSON.stringify({
+      ts    : Date.now(),
+      iso   : new Date().toISOString(),
+      chain : 'digest',
+      rssMb : Math.round((mem.rss / 1024 / 1024) * 10) / 10,
+      pid   : process.pid,
+    }));
+  } catch (err) {
+    warn('heartbeat write failed:', err.message);
+  }
+}
+
 async function main() {
   log('starting digest daemon');
   log(`  DB: ${require('./db').DB_PATH}`);
   log(`  tracker interval: ${TRACKER_INTERVAL_MS}ms`);
   log(`  reporting at ${REPORT_HOUR}:00 America/Toronto`);
+  // B5/F15: liveness file so monitor.js can detect daemon death.
+  writeHeartbeat();
+  setInterval(writeHeartbeat, HEARTBEAT_MS).unref();
   // Run an immediate tracker pass so first digest has data.
   await trackerOnce().catch((e) => warn('initial tracker pass failed:', e.message));
   // Fire-and-forget loops.
