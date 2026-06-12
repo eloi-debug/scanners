@@ -194,18 +194,30 @@ class Pipeline {
     // 3. GoPlus security gates
     const sec = enr.security || {};
     const flags = [];
+    // GoPlus outage handling (B8/F11): previously a hard reject. But GoPlus is
+    // a single 3rd-party dependency, and a transient outage was silently
+    // killing EVERY BSC candidate during the window — including legit launches.
+    // Degrade instead: skip the GoPlus-dependent gates (honeypot/tax/LP/holder
+    // concentration — their data is absent anyway) and surface a
+    // `safety-unverified` flag so the reader knows the security axis wasn't
+    // checked. highConviction.js excludes safety-unverified alerts from the
+    // master feed, so an unverified pool can never present as high-conviction.
     if (sec.error) {
-      // No GoPlus data — we cannot validate honeypot/tax/lock. Reject for safety.
-      this.log.info('reject: goplus unavailable', { tokenAddress, symbol: enr.symbol, error: sec.error });
-      return;
+      this.log.warn('goplus unavailable — degrading (safety-unverified)', {
+        tokenAddress, symbol: enr.symbol, error: sec.error,
+      });
+      flags.push('safety-unverified');
     }
+    // sec.sellTax is a fraction (0.05 = 5%). Threshold is in pct. Declared
+    // outside the gate block so the PASS log can reference them even on the
+    // degraded (sec.error) path, where they stay null.
+    const sellTaxPct = sec.sellTax != null ? sec.sellTax * 100 : null;
+    const buyTaxPct  = sec.buyTax  != null ? sec.buyTax  * 100 : null;
+    if (!sec.error) {
     if (sec.isHoneypot === true) {
       this.log.info('reject: honeypot', { tokenAddress, symbol: enr.symbol });
       return;
     }
-    // sec.sellTax is a fraction (0.05 = 5%). Threshold is in pct.
-    const sellTaxPct = sec.sellTax != null ? sec.sellTax * 100 : null;
-    const buyTaxPct  = sec.buyTax  != null ? sec.buyTax  * 100 : null;
     if (sellTaxPct !== null && sellTaxPct > t.maxSellTaxPct) {
       this.log.info('reject: sell tax too high', {
         tokenAddress, symbol: enr.symbol, sellTaxPct: sellTaxPct.toFixed(2), floor: t.maxSellTaxPct,
@@ -253,6 +265,7 @@ class Pipeline {
 
     if (buyTaxPct  !== null && buyTaxPct  > t.maxSellTaxPct) flags.push(`buy tax ${buyTaxPct.toFixed(1)}%`);
     if (sec.isMintable === true)                              flags.push('mintable');
+    } // end GoPlus-dependent gates (skipped when sec.error → safety-unverified)
 
     // 4. Deployer analysis (expensive — last gate)
     // Flag-not-reject pattern (mirrors eth-scanner): serious viral launches

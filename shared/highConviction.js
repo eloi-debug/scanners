@@ -51,8 +51,16 @@ function createDispatcher(opts) {
 
   return async function dispatch(alert) {
     const out = {};
+    // A candidate whose security axis couldn't be verified (e.g. GoPlus
+    // outage) must never reach the "pay attention now" master feed — the
+    // high-conviction promise is that the security checks actually passed,
+    // not that they were skipped. The chain channel still gets the alert
+    // (degraded, with the flag) so a human can judge it (B8/F11).
+    const safetyUnverified =
+      Array.isArray(alert.flags) && alert.flags.includes('safety-unverified');
     const isHighConviction =
-      masterChatId && Number.isFinite(alert.riskScore) && alert.riskScore >= threshold;
+      masterChatId && !safetyUnverified &&
+      Number.isFinite(alert.riskScore) && alert.riskScore >= threshold;
 
     // High-conviction copy goes out FIRST and on its OWN throttle queue so a
     // backlog of routine per-chain alerts can never delay the "pay attention
