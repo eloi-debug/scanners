@@ -238,6 +238,18 @@ class PriceOracle {
     return this.lastPrice;
   }
 
+  /**
+   * True when the cached price hasn't been refreshed from chain recently —
+   * either the oracle never succeeded (still on the hardcoded fallback) or
+   * the last successful refresh is older than `maxAgeMs`. Callers surface
+   * this on alerts so a reader knows USD figures may be off. Default
+   * staleness window is 2× the refresh interval (one missed cycle).
+   */
+  isStale(maxAgeMs = this.refreshMs * 2) {
+    if (!this.lastOk) return true;
+    return (Date.now() - this.lastOk) > maxAgeMs;
+  }
+
   /** True iff `addr` (lowercased) is the chain's wrapped native token. */
   isWnative(addr) {
     return addr && addr.toLowerCase() === this.cfg.wnative;

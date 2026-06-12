@@ -271,6 +271,13 @@ class Pipeline {
     // neutral score for a clean check.
     if (deployer.outage) flags.push('deployer-unverified');
 
+    // Oracle staleness: liquidity/volume USD figures are valued via the
+    // on-chain price oracle. If it hasn't refreshed recently the USD numbers
+    // (and the priceUsd entry) may be off — flag it so the reader knows.
+    if (this.oracle && typeof this.oracle.isStale === 'function' && this.oracle.isStale()) {
+      flags.push('price-stale');
+    }
+
     // ─── Score ───────────────────────────────────────────────────────────
     const holderCount = Number.isInteger(enr.holders.count) ? enr.holders.count : null;
     const scoring = calculateScore({
