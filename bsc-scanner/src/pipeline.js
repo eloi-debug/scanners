@@ -123,6 +123,11 @@ class Pipeline {
       topN           : 10,
       lpRetryDelayMs : this.config.goplusLpRetryMs || 0,
     };
+    // Kick off deployer analysis in parallel with enrichment. It's an
+    // independent network call (Alchemy/Ankr) that never throws, so starting
+    // it now overlaps its latency with DexScreener+GoPlus instead of paying
+    // for it serially after the gates. Consumed at the deployer gate below.
+    const deployerPromise = analyzeDeployer(this.config.chainId, tokenAddress);
     let enr = await enrichPair(enrichOpts);
 
     // Retry loop. DexScreener can take >60s to index a brand-new PancakeSwap
@@ -254,7 +259,7 @@ class Pipeline {
     // (e.g. bSTOCKS, 帕鲁家族) routinely use fresh deployer wallets. Hard
     // rejecting on age silently kills the highest-signal pairs. Surface
     // freshness as a warning flag and let the reader judge.
-    const deployer = await analyzeDeployer(this.config.chainId, tokenAddress);
+    const deployer = await deployerPromise;
     if (deployer.hasRugHistory) {
       this.log.info('reject: deployer rug history', { tokenAddress, symbol: enr.symbol });
       return;

@@ -229,8 +229,14 @@ class Pipeline {
     }
     if (enr.holders.topNShare === null) flags.push('holders-unknown');
 
-    // ─── GoPlus security check (Base = chainId 8453) ─────────────────────
-    const security = await goPlusCheck(this.config.chainId, tokenAddress);
+    // ─── GoPlus security + deployer analysis (parallel) ──────────────────
+    // Both are independent network calls and both never throw, so we fire
+    // them concurrently to shave one round-trip off the hot path. The gate
+    // logic below still consumes them in the original order.
+    const [security, deployer] = await Promise.all([
+      goPlusCheck(this.config.chainId, tokenAddress),
+      analyzeDeployer(this.config.chainId, tokenAddress),
+    ]);
     if (security && !security.error) {
       if (security.isHoneypot)       { this.log.info('reject: honeypot', { tokenAddress, symbol: enr.symbol }); return; }
       if (security.sellTax > 10)     { this.log.info('reject: sell tax > 10%', { tokenAddress, symbol: enr.symbol, sellTax: security.sellTax }); return; }
@@ -244,8 +250,7 @@ class Pipeline {
       this.log.warn('goplus error', { tokenAddress, error: security.error });
     }
 
-    // ─── Deployer analysis ───────────────────────────────────────────────
-    const deployer = await analyzeDeployer(this.config.chainId, tokenAddress);
+    // ─── Deployer gates (analysis already fetched above, in parallel) ────
     if (deployer.ageDays !== null && deployer.ageDays < t.minDeployerAgeDays) {
       this.log.info('reject: deployer too young', {
         tokenAddress, symbol: enr.symbol, ageDays: deployer.ageDays, floor: t.minDeployerAgeDays,
