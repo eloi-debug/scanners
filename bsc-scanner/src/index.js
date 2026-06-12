@@ -27,6 +27,7 @@ const { createDispatcher } = require('../../shared/highConviction');
 const { sendText }        = require('../../shared/telegram');
 const { createLogger }    = require('../../shared/logger');
 const { recordAlert }     = require('../../digest/src/recorder');
+const { getGovernor }     = require('../../shared/rpc');
 
 const log = createLogger('bsc-scanner');
 
@@ -40,6 +41,12 @@ async function main() {
     dryRun    : config.dryRun,
     thresholds: config.thresholds,
   });
+
+  // 0. Pre-create the per-chain CU governor with this process's configured
+  // budget BEFORE any RPC call lazily creates it at the 480 default. Base and
+  // BSC share one Alchemy key (500 CU/s per key); a 240/240 split keeps the
+  // combined draw under the cap. See config.cuBudgetPerSec.
+  getGovernor(config.chain, config.cuBudgetPerSec);
 
   // 1. Storage
   storage = new Storage({
