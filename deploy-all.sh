@@ -13,8 +13,9 @@
 #     setup uses a /etc/sudoers.d/ drop-in granting NOPASSWD on these two units.
 #
 # Usage:
-#   ./deploy-all.sh                 # pull + restart all deployed scanners
+#   ./deploy-all.sh                 # pull + restart all deployed scanners + digest
 #   ./deploy-all.sh base bsc        # pull + restart only the listed chains
+#   ./deploy-all.sh digest          # pull + restart only the digest daemon
 #   SKIP_PULL=1 ./deploy-all.sh     # restart without git-pull (config-only deploy)
 
 set -euo pipefail
@@ -22,10 +23,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-ALL_CHAINS=(base bsc hyperliquid ton tron)
+ALL_CHAINS=(base bsc eth hyperliquid ton tron)
 TARGETS=("$@")
+# When no positional targets are given we deploy everything (all chains + digest).
+DEPLOY_ALL=0
 if [ "${#TARGETS[@]}" -eq 0 ]; then
   TARGETS=("${ALL_CHAINS[@]}")
+  DEPLOY_ALL=1
 fi
 
 if [ "${SKIP_PULL:-0}" != "1" ]; then
@@ -42,6 +46,11 @@ if [ -f shared/package.json ]; then
 fi
 
 for chain in "${TARGETS[@]}"; do
+  # digest does not follow the ${chain}-scanner pattern; handled separately below.
+  if [ "$chain" = "digest" ]; then
+    continue
+  fi
+
   dir="${chain}-scanner"
   svc="${chain}-scanner.service"
 
@@ -53,7 +62,7 @@ for chain in "${TARGETS[@]}"; do
   echo "[deploy] ${chain}: npm install…"
   (cd "$dir" && npm install --omit=dev --no-fund --no-audit) >/dev/null
 
-  if systemctl list-unit-files --no-legend | awk '{print $1}' | grep -qx "$svc"; then
+  if systemctl cat "$svc" >/dev/null 2>&1; then
     echo "[deploy] ${chain}: systemctl restart ${svc}"
     sudo systemctl restart "$svc"
     sleep 1
@@ -64,5 +73,37 @@ for chain in "${TARGETS[@]}"; do
     echo "[deploy] ${chain}: systemd unit ${svc} not installed (skipping restart)"
   fi
 done
+
+# digest daemon — special-cased: its dir is `digest/` (not `digest-scanner/`)
+# and its unit is `scanner-digest.service` (not `digest-scanner.service`), so it
+# does not fit the ${chain}-scanner naming pattern used in the loop above.
+# Restart it only when no explicit chain targets were given (i.e. full deploy),
+# or when "digest" is named explicitly on the command line.
+DEPLOY_DIGEST="$DEPLOY_ALL"
+for t in "${TARGETS[@]}"; do
+  if [ "$t" = "digest" ]; then DEPLOY_DIGEST=1; fi
+done
+if [ "$DEPLOY_DIGEST" = "1" ]; then
+  dir="digest"
+  svc="scanner-digest.service"
+
+  if [ ! -d "$dir" ]; then
+    echo "[deploy] skip digest: directory missing (not built yet)"
+  else
+    echo "[deploy] digest: npm install…"
+    (cd "$dir" && npm install --omit=dev --no-fund --no-audit) >/dev/null
+
+    if systemctl cat "$svc" >/dev/null 2>&1; then
+      echo "[deploy] digest: systemctl restart ${svc}"
+      sudo systemctl restart "$svc"
+      sleep 1
+      sudo systemctl --no-pager --quiet is-active "$svc" \
+        && echo "[deploy] digest: active ✓" \
+        || { echo "[deploy] digest: NOT ACTIVE — recent logs:"; sudo journalctl -u "$svc" -n 20 --no-pager; }
+    else
+      echo "[deploy] digest: systemd unit ${svc} not installed (skipping restart)"
+    fi
+  fi
+fi
 
 echo "[deploy] done."
