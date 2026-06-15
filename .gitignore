@@ -15,6 +15,7 @@ node_modules/
 **/*.log
 **/.alerted-*.json
 **/seen.json
+.monitor-state.json
 
 # editor / OS
 .DS_Store

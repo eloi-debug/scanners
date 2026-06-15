@@ -8,8 +8,11 @@
  * an eth_call (no signing, no real tx) simulating a sell of a tiny notional
  * from the zero address. If the call reverts with a string containing
  * "TRANSFER_FAILED" (or other anti-honeypot trip phrases), we flag the token
- * as a honeypot. A successful call (or any non-honeypot revert) is treated
- * as "applicable + clean".
+ * as a honeypot. Only a RECOGNISED benign revert (the zero-balance sender
+ * tripping the transfer/maths check) is treated as "applicable + clean". Any
+ * unrecognised revert — or an unexpected successful return — is INCONCLUSIVE
+ * (applicable:false), so the pipeline flags it `honeypot-unchecked` rather
+ * than silently treating an unknown failure as safe.
  *
  * Coverage caveat
  * ───────────────
@@ -72,6 +75,26 @@ function isHoneypotRevert(message) {
   return HONEYPOT_REVERT_PATTERNS.some((rx) => rx.test(message));
 }
 
+// Reverts that mean "the sell path itself worked, the sender just had no
+// balance" — i.e. a clean, non-honeypot result. We sell from 0x0 (zero
+// balance), so a legit token trips one of these at the transfer/maths step.
+const BENIGN_REVERT_PATTERNS = [
+  /ds-math-sub-underflow/i,
+  /subtraction overflow/i,
+  /arithmetic operation/i,            // 0x11 panic (under/overflow)
+  /transfer amount exceeds balance/i,
+  /exceeds balance/i,
+  /\bSTF\b/,                          // SafeERC20: SafeTransferFrom
+  /INSUFFICIENT_INPUT_AMOUNT/i,
+  /INSUFFICIENT_LIQUIDITY/i,
+  /INSUFFICIENT_OUTPUT_AMOUNT/i,
+];
+
+function isBenignRevert(message) {
+  if (!message || typeof message !== 'string') return false;
+  return BENIGN_REVERT_PATTERNS.some((rx) => rx.test(message));
+}
+
 /**
  * Simulate a small sell of `tokenAddress` through the HyperSwap V2 router.
  *
@@ -117,18 +140,27 @@ async function simulateSell({ url, chain, router, tokenAddress, weth, variant })
     });
     // If we got here without a thrown error, the call returned data (rare —
     // most honeypot sims revert because the from-address has zero balance).
-    // We can't conclude honeypot one way or the other; mark as inconclusive.
-    return { isHoneypot: false, reason: 'call_returned', applicable: true, raw: result };
+    // We can't conclude honeypot one way or the other; mark inconclusive
+    // (not-applicable) so the pipeline flags `honeypot-unchecked` rather than
+    // treating it as a clean sell.
+    return { isHoneypot: false, reason: 'call_returned (inconclusive)', applicable: false, raw: result };
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
     if (isHoneypotRevert(msg)) {
       log.info('honeypot revert', { tokenAddress, message: msg.slice(0, 120) });
       return { isHoneypot: true, reason: msg.slice(0, 200), applicable: true };
     }
-    // Most legit tokens revert at the balance check ("ds-math-sub-underflow"
-    // or "STF") because the sender (0x0) has no balance. That's not a
-    // honeypot signal — the sell-path machinery itself worked.
-    return { isHoneypot: false, reason: msg.slice(0, 200), applicable: true };
+    // A legit token reverts at the balance/maths check because the sender (0x0)
+    // has no balance — the sell-path machinery itself worked. Only THESE
+    // recognised benign reverts count as a clean, applicable result.
+    if (isBenignRevert(msg)) {
+      return { isHoneypot: false, reason: msg.slice(0, 200), applicable: true };
+    }
+    // Any other revert is INCONCLUSIVE — we can't distinguish a benign failure
+    // from a honeypot we don't have a pattern for. Mark not-applicable so the
+    // pipeline records `honeypot-unchecked` instead of treating it as safe.
+    log.info('inconclusive sell revert', { tokenAddress, message: msg.slice(0, 120) });
+    return { isHoneypot: false, reason: `inconclusive: ${msg.slice(0, 180)}`, applicable: false };
   }
 }
 

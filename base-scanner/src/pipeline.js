@@ -128,6 +128,12 @@ class Pipeline {
   }
 
   // ─── Stage 2: full evaluation ──────────────────────────────────────────
+  // `phase` is 'confirm' for a normal/confirmation pass (default) — it runs the
+  // full gate stack and dispatches the canonical alert. The provisional pass is
+  // handled separately in _provisional() below (B2/F1): when a pool is still
+  // under the min-age floor we no longer wait ~30 min in silence — we emit a
+  // fast, safety-gated provisional alert immediately and schedule this confirm
+  // pass for the min-age mark.
   async _evaluate(payload) {
     const { pool, tokenAddress, variant, token0, token1, blockNumber } = payload;
     const t = this.config.thresholds;
@@ -182,10 +188,21 @@ class Pipeline {
         this.log.info('reject: age window exhausted', { pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes });
         return;
       }
-      this.log.info('defer: under min-age floor — will re-evaluate', {
+      this.log.info('defer: under min-age floor — provisional + re-evaluate', {
         pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes,
         floor: t.minAgeMinutes, sleepSec,
       });
+      // B2/F1: emit a fast, safety-gated provisional alert now instead of
+      // staying silent for the whole floor. _provisional applies the rug-
+      // suppression gates (liquidity floor + honeypot + deployer rug history)
+      // and dispatches a `provisional`-flagged alert that highConviction.js
+      // keeps OUT of the master feed. Fire-and-forget; never blocks the defer.
+      if (!payload._provisionalSent) {
+        payload._provisionalSent = true;
+        this._provisional(payload, enr).catch((err) => {
+          this.log.error('provisional alert failed', { pool, error: err.message });
+        });
+      }
       setTimeout(() => {
         this._evaluate(payload).catch((err) => {
           this.log.error('deferred evaluation failed', { pool, error: err.message });
@@ -205,15 +222,45 @@ class Pipeline {
     if (enr.volume5mUsd === null) {
       this.log.info('reject: vol unknown (post min-age, dead pool)', { pool, symbol: enr.symbol });
       return;
-    } else if (!(enr.volume5mUsd >= t.minVolume5mUsd)) {
-      this.log.info('reject: vol below floor', { pool, symbol: enr.symbol, volume5mUsd: enr.volume5mUsd });
-      return;
     }
     if (enr.txns5m === null) {
       this.log.info('reject: txns unknown (post min-age, dead pool)', { pool, symbol: enr.symbol });
       return;
-    } else if (!(enr.txns5m >= t.minTxns5m)) {
-      this.log.info('reject: txns below floor', { pool, symbol: enr.symbol, txns5m: enr.txns5m });
+    }
+
+    // The on-chain enricher only samples a short window of Swap logs (~20s,
+    // enr.volumeWindowSec) — NOT a true 5 minutes. Gating the 5-min floor
+    // against a 20s sample understated volume ~15× and silently dropped legit
+    // pools (F7). Normalize the sample to a 5-min estimate before gating.
+    const windowSec = Number.isFinite(enr.volumeWindowSec) && enr.volumeWindowSec > 0
+      ? enr.volumeWindowSec : 300;
+    const scaleTo5m = 300 / windowSec;
+    const vol5mEst  = enr.volume5mUsd * scaleTo5m;
+    const txns5mEst = enr.txns5m * scaleTo5m;
+    // Minimum-sample guard: extrapolating from one or two swaps is too noisy
+    // to trust. Require at least MIN_SAMPLE_TXNS observed swaps in the window
+    // before we believe the estimate; flag short windows so the reader knows
+    // the 5m figures are estimated, not measured.
+    const MIN_SAMPLE_TXNS = 3;
+    if (windowSec < 300) {
+      if (enr.txns5m < MIN_SAMPLE_TXNS) {
+        this.log.info('reject: volume sample too thin to extrapolate', {
+          pool, symbol: enr.symbol, sampleTxns: enr.txns5m, windowSec,
+        });
+        return;
+      }
+      flags.push(`vol-est ${windowSec}s→5m`);
+    }
+    if (!(vol5mEst >= t.minVolume5mUsd)) {
+      this.log.info('reject: vol below floor (5m est)', {
+        pool, symbol: enr.symbol, vol5mEst: Math.round(vol5mEst), sampleUsd: enr.volume5mUsd, windowSec,
+      });
+      return;
+    }
+    if (!(txns5mEst >= t.minTxns5m)) {
+      this.log.info('reject: txns below floor (5m est)', {
+        pool, symbol: enr.symbol, txns5mEst: Math.round(txns5mEst), sampleTxns: enr.txns5m, windowSec,
+      });
       return;
     }
 
@@ -229,8 +276,14 @@ class Pipeline {
     }
     if (enr.holders.topNShare === null) flags.push('holders-unknown');
 
-    // ─── GoPlus security check (Base = chainId 8453) ─────────────────────
-    const security = await goPlusCheck(this.config.chainId, tokenAddress);
+    // ─── GoPlus security + deployer analysis (parallel) ──────────────────
+    // Both are independent network calls and both never throw, so we fire
+    // them concurrently to shave one round-trip off the hot path. The gate
+    // logic below still consumes them in the original order.
+    const [security, deployer] = await Promise.all([
+      goPlusCheck(this.config.chainId, tokenAddress),
+      analyzeDeployer(this.config.chainId, tokenAddress),
+    ]);
     if (security && !security.error) {
       if (security.isHoneypot)       { this.log.info('reject: honeypot', { tokenAddress, symbol: enr.symbol }); return; }
       if (security.sellTax > 10)     { this.log.info('reject: sell tax > 10%', { tokenAddress, symbol: enr.symbol, sellTax: security.sellTax }); return; }
@@ -244,8 +297,7 @@ class Pipeline {
       this.log.warn('goplus error', { tokenAddress, error: security.error });
     }
 
-    // ─── Deployer analysis ───────────────────────────────────────────────
-    const deployer = await analyzeDeployer(this.config.chainId, tokenAddress);
+    // ─── Deployer gates (analysis already fetched above, in parallel) ────
     if (deployer.ageDays !== null && deployer.ageDays < t.minDeployerAgeDays) {
       this.log.info('reject: deployer too young', {
         tokenAddress, symbol: enr.symbol, ageDays: deployer.ageDays, floor: t.minDeployerAgeDays,
@@ -261,6 +313,17 @@ class Pipeline {
     if (deployer.ageDays !== null && deployer.ageDays < 7) {
       flags.push(`deployer-fresh ${deployer.ageDays}d`);
     }
+    // Provider outage: both Alchemy and Ankr failed, so the deployer axis is
+    // unverified (neutral 12/25). Surface it so the reader doesn't mistake the
+    // neutral score for a clean check.
+    if (deployer.outage) flags.push('deployer-unverified');
+
+    // Oracle staleness: liquidity/volume USD figures are valued via the
+    // on-chain price oracle. If it hasn't refreshed recently the USD numbers
+    // (and the priceUsd entry) may be off — flag it so the reader knows.
+    if (this.oracle && typeof this.oracle.isStale === 'function' && this.oracle.isStale()) {
+      flags.push('price-stale');
+    }
 
     // ─── Score ───────────────────────────────────────────────────────────
     const holderCount = Number.isInteger(enr.holders.count) ? enr.holders.count : null;
@@ -269,6 +332,10 @@ class Pipeline {
       // For scoring purposes, treat unknown volume as 0 so the volume axis
       // contributes nothing. Threshold gate is already handled above.
       volume5mUsd : enr.volume5mUsd == null ? 0 : enr.volume5mUsd,
+      // Normalize the short on-chain sample window to a 5-min estimate inside
+      // the scorer (mirrors the gate above) so the volume axis isn't graded as
+      // if a ~20s sample were a full 5 minutes.
+      volumeWindowSec : enr.volumeWindowSec,
       deployer,
       holders     : { count: holderCount, topNShare: enr.holders.topNShare },
       tiers       : this.config.tiers,
@@ -283,6 +350,9 @@ class Pipeline {
       name         : enr.name   || enr.symbol || 'Unknown',
       ageMinutes   : Number.isFinite(enr.ageMinutes) ? enr.ageMinutes : 0,
       liquidityUsd : enr.liquidityUsd,
+      // Entry price at alert time, consumed by the digest recorder so the
+      // daily report can compute true-since-alert performance.
+      priceUsd     : Number.isFinite(enr.priceUsd) && enr.priceUsd > 0 ? enr.priceUsd : null,
       // Null vol/tx need to be serialised as 0 for the alert schema.
       volume5mUsd  : enr.volume5mUsd == null ? 0 : enr.volume5mUsd,
       txns5m       : enr.txns5m     == null ? 0 : Math.trunc(enr.txns5m),
@@ -290,6 +360,9 @@ class Pipeline {
       riskScore    : scoring.riskScore,
       subScores    : scoring.subScores,
       reasons      : scoring.reasons,
+      // B2/F1: confirmation pass — the only phase allowed to reach the
+      // high-conviction master feed.
+      phase        : 'confirmed',
       flags        : [variant, ...flags],
       links        : {
         dexscreener: enr.links.dexscreener,
@@ -314,6 +387,98 @@ class Pipeline {
       ageMinutes  : alert.ageMinutes,
       flags       : alert.flags,
       pool,
+    });
+    await this.dispatch(alert);
+  }
+
+  // ─── Provisional (pre-min-age) alert ───────────────────────────────────
+  // B2/F1: a fast "🟡 fresh" alert sent while the pool is still under the
+  // min-age floor. It reuses the enrichment already in hand and applies only
+  // the rug-suppression gates that matter at t≈0 (liquidity floor, GoPlus
+  // honeypot, deployer rug history). It is always flagged `provisional` so the
+  // high-conviction master feed ignores it — the confirmation pass at min-age
+  // is the only thing that can reach that feed. Never throws.
+  async _provisional(payload, enr) {
+    const { pool, tokenAddress, variant } = payload;
+    const t = this.config.thresholds;
+
+    // Liquidity floor still applies — a sub-floor pool isn't worth a ping.
+    if (!(enr.liquidityUsd >= t.minLiquidityUsd)) {
+      this.log.info('provisional skip: liq below floor', { pool, symbol: enr.symbol });
+      return;
+    }
+
+    const flags = ['provisional', `fresh <${t.minAgeMinutes}m`];
+
+    const [security, deployer] = await Promise.all([
+      goPlusCheck(this.config.chainId, tokenAddress),
+      analyzeDeployer(this.config.chainId, tokenAddress),
+    ]);
+
+    // Hard safety gates — these are the rug-suppression checks the min-age
+    // floor was a proxy for. If any trips, we stay silent (no provisional).
+    if (security && !security.error) {
+      if (security.isHoneypot)   { this.log.info('provisional skip: honeypot', { tokenAddress, symbol: enr.symbol }); return; }
+      if (security.sellTax > 10) { this.log.info('provisional skip: sell tax > 10%', { tokenAddress, symbol: enr.symbol }); return; }
+      if (security.buyTax > 10)  flags.push(`buy tax ${security.buyTax}%`);
+      if (security.sellTax > 5)  flags.push(`sell tax ${security.sellTax}%`);
+      if (security.isMintable)   flags.push('mintable');
+      if (!security.lpLocked)    flags.push('LP not locked');
+    } else {
+      // No GoPlus safety data on a brand-new pool → can't clear honeypot risk.
+      // Don't gamble a provisional ping on an unverified fresh token.
+      this.log.info('provisional skip: safety unverified', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+    if (deployer.hasRugHistory) {
+      this.log.info('provisional skip: deployer rug history', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+    if (deployer.outage) flags.push('deployer-unverified');
+
+    const holderCount = Number.isInteger(enr.holders.count) ? enr.holders.count : null;
+    const scoring = calculateScore({
+      liquidityUsd    : enr.liquidityUsd,
+      volume5mUsd     : enr.volume5mUsd == null ? 0 : enr.volume5mUsd,
+      volumeWindowSec : enr.volumeWindowSec,
+      deployer,
+      holders         : { count: holderCount, topNShare: enr.holders.topNShare },
+      tiers           : this.config.tiers,
+    });
+
+    const alert = {
+      chain        : 'base',
+      tokenAddress,
+      pairAddress  : pool,
+      symbol       : enr.symbol || tokenAddress.slice(0, 8),
+      name         : enr.name   || enr.symbol || 'Unknown',
+      ageMinutes   : Number.isFinite(enr.ageMinutes) ? enr.ageMinutes : 0,
+      liquidityUsd : enr.liquidityUsd,
+      priceUsd     : Number.isFinite(enr.priceUsd) && enr.priceUsd > 0 ? enr.priceUsd : null,
+      volume5mUsd  : enr.volume5mUsd == null ? 0 : enr.volume5mUsd,
+      txns5m       : enr.txns5m     == null ? 0 : Math.trunc(enr.txns5m),
+      holderCount,
+      riskScore    : scoring.riskScore,
+      subScores    : scoring.subScores,
+      reasons      : scoring.reasons,
+      phase        : 'provisional',
+      flags        : [variant, ...flags],
+      links        : {
+        dexscreener: enr.links.dexscreener,
+        explorer   : enr.links.explorer || `https://basescan.org/token/${tokenAddress}`,
+        chart      : enr.links.chart    || enr.links.dexscreener,
+      },
+      detectedAt   : new Date().toISOString(),
+    };
+
+    const { valid, errors } = validateAlert(alert);
+    if (!valid) {
+      this.log.error('provisional alert failed schema validation', { errors, pool, tokenAddress });
+      return;
+    }
+
+    this.log.info('PROVISIONAL → dispatching', {
+      symbol: alert.symbol, riskScore: alert.riskScore, ageMinutes: alert.ageMinutes, pool,
     });
     await this.dispatch(alert);
   }

@@ -123,6 +123,11 @@ class Pipeline {
       topN           : 10,
       lpRetryDelayMs : this.config.goplusLpRetryMs || 0,
     };
+    // Kick off deployer analysis in parallel with enrichment. It's an
+    // independent network call (Alchemy/Ankr) that never throws, so starting
+    // it now overlaps its latency with DexScreener+GoPlus instead of paying
+    // for it serially after the gates. Consumed at the deployer gate below.
+    const deployerPromise = analyzeDeployer(this.config.chainId, tokenAddress);
     let enr = await enrichPair(enrichOpts);
 
     // Retry loop. DexScreener can take >60s to index a brand-new PancakeSwap
@@ -162,10 +167,19 @@ class Pipeline {
         this.log.info('reject: age window exhausted', { pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes });
         return;
       }
-      this.log.info('defer: under min-age floor — will re-evaluate', {
+      this.log.info('defer: under min-age floor — provisional + re-evaluate', {
         pool, symbol: enr.symbol, ageMinutes: enr.ageMinutes,
         floor: t.minAgeMinutes, sleepSec,
       });
+      // B2/F1: fast safety-gated provisional alert now, instead of staying
+      // silent for the whole min-age floor. enr already carries GoPlus
+      // security (DexScreener path), so the provisional pass reuses it.
+      if (!payload._provisionalSent) {
+        payload._provisionalSent = true;
+        this._provisional(payload, enr, deployerPromise).catch((err) => {
+          this.log.error('provisional alert failed', { pool, error: err.message });
+        });
+      }
       setTimeout(() => {
         this._evaluate(payload).catch((err) => {
           this.log.error('deferred evaluation failed', { pool, error: err.message });
@@ -189,18 +203,30 @@ class Pipeline {
     // 3. GoPlus security gates
     const sec = enr.security || {};
     const flags = [];
+    // GoPlus outage handling (B8/F11): previously a hard reject. But GoPlus is
+    // a single 3rd-party dependency, and a transient outage was silently
+    // killing EVERY BSC candidate during the window — including legit launches.
+    // Degrade instead: skip the GoPlus-dependent gates (honeypot/tax/LP/holder
+    // concentration — their data is absent anyway) and surface a
+    // `safety-unverified` flag so the reader knows the security axis wasn't
+    // checked. highConviction.js excludes safety-unverified alerts from the
+    // master feed, so an unverified pool can never present as high-conviction.
     if (sec.error) {
-      // No GoPlus data — we cannot validate honeypot/tax/lock. Reject for safety.
-      this.log.info('reject: goplus unavailable', { tokenAddress, symbol: enr.symbol, error: sec.error });
-      return;
+      this.log.warn('goplus unavailable — degrading (safety-unverified)', {
+        tokenAddress, symbol: enr.symbol, error: sec.error,
+      });
+      flags.push('safety-unverified');
     }
+    // sec.sellTax is a fraction (0.05 = 5%). Threshold is in pct. Declared
+    // outside the gate block so the PASS log can reference them even on the
+    // degraded (sec.error) path, where they stay null.
+    const sellTaxPct = sec.sellTax != null ? sec.sellTax * 100 : null;
+    const buyTaxPct  = sec.buyTax  != null ? sec.buyTax  * 100 : null;
+    if (!sec.error) {
     if (sec.isHoneypot === true) {
       this.log.info('reject: honeypot', { tokenAddress, symbol: enr.symbol });
       return;
     }
-    // sec.sellTax is a fraction (0.05 = 5%). Threshold is in pct.
-    const sellTaxPct = sec.sellTax != null ? sec.sellTax * 100 : null;
-    const buyTaxPct  = sec.buyTax  != null ? sec.buyTax  * 100 : null;
     if (sellTaxPct !== null && sellTaxPct > t.maxSellTaxPct) {
       this.log.info('reject: sell tax too high', {
         tokenAddress, symbol: enr.symbol, sellTaxPct: sellTaxPct.toFixed(2), floor: t.maxSellTaxPct,
@@ -248,13 +274,14 @@ class Pipeline {
 
     if (buyTaxPct  !== null && buyTaxPct  > t.maxSellTaxPct) flags.push(`buy tax ${buyTaxPct.toFixed(1)}%`);
     if (sec.isMintable === true)                              flags.push('mintable');
+    } // end GoPlus-dependent gates (skipped when sec.error → safety-unverified)
 
     // 4. Deployer analysis (expensive — last gate)
     // Flag-not-reject pattern (mirrors eth-scanner): serious viral launches
     // (e.g. bSTOCKS, 帕鲁家族) routinely use fresh deployer wallets. Hard
     // rejecting on age silently kills the highest-signal pairs. Surface
     // freshness as a warning flag and let the reader judge.
-    const deployer = await analyzeDeployer(this.config.chainId, tokenAddress);
+    const deployer = await deployerPromise;
     if (deployer.hasRugHistory) {
       this.log.info('reject: deployer rug history', { tokenAddress, symbol: enr.symbol });
       return;
@@ -268,6 +295,10 @@ class Pipeline {
       // Cleared the floor but still <1wk old — softer warning.
       flags.push(`deployer-fresh ${deployer.ageDays}d`);
     }
+    // Provider outage: both Alchemy and Ankr failed, so the deployer axis is
+    // unverified (neutral 12/25). Surface it so the reader doesn't mistake the
+    // neutral score for a clean check.
+    if (deployer.outage) flags.push('deployer-unverified');
 
     // 5. Score
     const scoring = calculateScore({
@@ -290,12 +321,18 @@ class Pipeline {
       name         : enr.name   || enr.symbol || 'Unknown',
       ageMinutes   : Number.isFinite(enr.ageMinutes) ? enr.ageMinutes : 0,
       liquidityUsd : enr.liquidityUsd,
+      // Entry price at alert time, consumed by the digest recorder so the
+      // daily report can compute true-since-alert performance.
+      priceUsd     : Number.isFinite(enr.priceUsd) && enr.priceUsd > 0 ? enr.priceUsd : null,
       volume5mUsd  : enr.volume5mUsd,
       txns5m       : Math.trunc(enr.txns5m),
       holderCount  : null,
       riskScore    : scoring.riskScore,
       subScores    : scoring.subScores,
       reasons      : scoring.reasons,
+      // B2/F1: confirmation pass — the only phase allowed into the
+      // high-conviction master feed.
+      phase        : 'confirmed',
       flags        : [variant, ...flags],
       links        : {
         dexscreener: enr.links.dexscreener,
@@ -322,6 +359,97 @@ class Pipeline {
       lpLockedPct  : sec.lpLockedPct?.toFixed(2),
       top10Pct     : sec.topNHoldersPct?.toFixed(2),
       pool,
+    });
+    await this.dispatch(alert);
+  }
+
+  // ─── Provisional (pre-min-age) alert ───────────────────────────────────
+  // B2/F1: a fast "🟡 fresh" alert sent while the pool is still under the
+  // min-age floor, reusing the enrichment already in hand. Applies only the
+  // rug-suppression gates that matter at t≈0 (liquidity floor, GoPlus
+  // honeypot/sell-tax, deployer rug history). Always flagged `provisional`,
+  // so highConviction.js keeps it out of the master feed. Never throws.
+  async _provisional(payload, enr, deployerPromise) {
+    const { pool, tokenAddress, variant } = payload;
+    const t = this.config.thresholds;
+
+    if (!(enr.liquidityUsd >= t.minLiquidityUsd)) {
+      this.log.info('provisional skip: liq below floor', { pool, symbol: enr.symbol });
+      return;
+    }
+
+    const sec = enr.security || {};
+    // No GoPlus data on a brand-new pool → can't clear honeypot risk; don't
+    // gamble a provisional ping on an unverified fresh token.
+    if (sec.error) {
+      this.log.info('provisional skip: safety unverified', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+    if (sec.isHoneypot === true) {
+      this.log.info('provisional skip: honeypot', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+    const sellTaxPct = sec.sellTax != null ? sec.sellTax * 100 : null;
+    if (sellTaxPct !== null && sellTaxPct > t.maxSellTaxPct) {
+      this.log.info('provisional skip: sell tax too high', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+
+    const deployer = await deployerPromise;
+    if (deployer.hasRugHistory) {
+      this.log.info('provisional skip: deployer rug history', { tokenAddress, symbol: enr.symbol });
+      return;
+    }
+
+    const flags = ['provisional', `fresh <${t.minAgeMinutes}m`];
+    if (sellTaxPct !== null && sellTaxPct > 5) flags.push(`sell tax ${sellTaxPct.toFixed(1)}%`);
+    if (sec.isMintable === true) flags.push('mintable');
+    if (deployer.outage) flags.push('deployer-unverified');
+
+    const scoring = calculateScore({
+      liquidityUsd: enr.liquidityUsd,
+      volume5mUsd : enr.volume5mUsd,
+      deployer,
+      holders     : {
+        count     : null,
+        topNShare : sec.topNHoldersPct != null ? sec.topNHoldersPct / 100 : null,
+      },
+      tiers       : this.config.tiers,
+    });
+
+    const alert = {
+      chain        : 'bsc',
+      tokenAddress,
+      pairAddress  : pool,
+      symbol       : enr.symbol || tokenAddress.slice(0, 8),
+      name         : enr.name   || enr.symbol || 'Unknown',
+      ageMinutes   : Number.isFinite(enr.ageMinutes) ? enr.ageMinutes : 0,
+      liquidityUsd : enr.liquidityUsd,
+      priceUsd     : Number.isFinite(enr.priceUsd) && enr.priceUsd > 0 ? enr.priceUsd : null,
+      volume5mUsd  : enr.volume5mUsd,
+      txns5m       : Math.trunc(enr.txns5m),
+      holderCount  : null,
+      riskScore    : scoring.riskScore,
+      subScores    : scoring.subScores,
+      reasons      : scoring.reasons,
+      phase        : 'provisional',
+      flags        : [variant, ...flags],
+      links        : {
+        dexscreener: enr.links.dexscreener,
+        explorer   : enr.links.explorer || `https://bscscan.com/token/${tokenAddress}`,
+        chart      : enr.links.chart    || enr.links.dexscreener,
+      },
+      detectedAt   : new Date().toISOString(),
+    };
+
+    const { valid, errors } = validateAlert(alert);
+    if (!valid) {
+      this.log.error('provisional alert failed schema validation', { errors, pool, tokenAddress });
+      return;
+    }
+
+    this.log.info('PROVISIONAL → dispatching', {
+      symbol: alert.symbol, riskScore: alert.riskScore, ageMinutes: alert.ageMinutes, pool,
     });
     await this.dispatch(alert);
   }

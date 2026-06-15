@@ -51,14 +51,38 @@ function createDispatcher(opts) {
 
   return async function dispatch(alert) {
     const out = {};
-    out.chain = await sendAlert(chainChatId, alert, { botToken });
+    // A candidate whose security axis couldn't be verified (e.g. GoPlus
+    // outage) must never reach the "pay attention now" master feed — the
+    // high-conviction promise is that the security checks actually passed,
+    // not that they were skipped. The chain channel still gets the alert
+    // (degraded, with the flag) so a human can judge it (B8/F11).
+    const safetyUnverified =
+      Array.isArray(alert.flags) && alert.flags.includes('safety-unverified');
+    // Provisional alerts (B2/F1) are fast, pre-min-age pings that have NOT
+    // passed the full confirmation gate stack. Only a `confirmed`-phase alert
+    // may reach the master feed, so a fresh pool can't present as
+    // high-conviction before it has survived the min-age confirmation pass.
+    const isProvisional =
+      alert.phase === 'provisional' ||
+      (Array.isArray(alert.flags) && alert.flags.includes('provisional'));
+    const isHighConviction =
+      masterChatId && !safetyUnverified && !isProvisional &&
+      Number.isFinite(alert.riskScore) && alert.riskScore >= threshold;
 
-    if (masterChatId && Number.isFinite(alert.riskScore) && alert.riskScore >= threshold) {
+    // High-conviction copy goes out FIRST and on its OWN throttle queue so a
+    // backlog of routine per-chain alerts can never delay the "pay attention
+    // now" master feed (F6). The two sends target different chats, so running
+    // them on independent queues stays within Telegram's per-chat limits.
+    if (isHighConviction) {
       log.info('forwarding to high-conviction feed', {
         chain: alert.chain, symbol: alert.symbol, score: alert.riskScore, threshold,
       });
-      out.master = await sendAlert(masterChatId, alert, { botToken });
+      out.master = await sendAlert(masterChatId, alert, {
+        botToken, queueKey: 'high-conviction',
+      });
     }
+
+    out.chain = await sendAlert(chainChatId, alert, { botToken });
     return out;
   };
 }

@@ -21,6 +21,7 @@
 const WebSocket    = require('ws');
 const EventEmitter = require('events');
 const { createLogger } = require('../../shared/logger');
+const { backfillLogs, getHeadBlock } = require('../../shared/wsBackfill');
 
 // Verified via Keccak-256 (see /tmp/bsc-topics.js):
 //   PairCreated(address,address,address,uint256)            (PancakeSwap v2)
@@ -31,11 +32,17 @@ const TOPIC_POOL_CREATED_V3 = '0x783cca1c0412dd0d695e784568c96da2e9c22ff989357a2
 const RECONNECT_INITIAL_MS = 2_000;
 const RECONNECT_MAX_MS     = 60_000;
 const PING_INTERVAL_MS     = 30_000;
+// If a ping goes unanswered for this long the socket is half-open ("green but
+// dead") — force-close it so the normal reconnect + backfill path runs (B4).
+const PONG_TIMEOUT_MS      = 10_000;
 
 class BscListener extends EventEmitter {
   constructor({ alchemyApiKey, factories }) {
     super();
     this.url       = `wss://bnb-mainnet.g.alchemy.com/v2/${alchemyApiKey}`;
+    // Governed https endpoint for reconnect backfill (eth_getLogs / blockNumber).
+    this.httpUrl   = `https://bnb-mainnet.g.alchemy.com/v2/${alchemyApiKey}`;
+    this.chain     = 'bsc';
     this.factories = factories; // { pancakeV2, pancakeV3 }
     this.log       = createLogger('listener');
 
@@ -47,6 +54,53 @@ class BscListener extends EventEmitter {
     this.pendingReqs   = new Map(); // id → { method, factory, variant }
     this.subscriptions = new Map(); // subId → { factory, variant }
     this.pingTimer     = null;
+    this.pongTimer     = null;
+    // Highest block we've processed a log from — the backfill cursor (B4/F2).
+    this.lastBlockSeen = null;
+    // Liveness signals for the heartbeat (B5/F3). lastEventTs advances on every
+    // processed log; connected/lastConnectedTs track socket state so the
+    // monitor can tell "process alive but feed dead" from a real outage.
+    this.lastEventTs     = null;
+    this.lastConnectedTs = null;
+  }
+
+  // Snapshot consumed by heartbeat._tick() so monitor.js sees pipeline (not
+  // just process) liveness.
+  liveness() {
+    return {
+      connected       : this.connected,
+      lastEventTs     : this.lastEventTs,
+      lastConnectedTs : this.lastConnectedTs,
+    };
+  }
+
+  // (address, topic0, variant) tuples for backfill — one per factory sub.
+  _backfillSubs() {
+    return [
+      { address: this.factories.pancakeV2, factory: this.factories.pancakeV2, topic0: TOPIC_PAIR_CREATED_V2, variant: 'pancake-v2' },
+      { address: this.factories.pancakeV3, factory: this.factories.pancakeV3, topic0: TOPIC_POOL_CREATED_V3, variant: 'pancake-v3' },
+    ];
+  }
+
+  // Replay events missed while the socket was down. Bounded eth_getLogs over
+  // (lastBlockSeen, head]. Never throws — a failed backfill just leaves a gap.
+  async _backfillGap() {
+    if (this.lastBlockSeen == null) return; // nothing seen yet — clean start
+    try {
+      const head = await getHeadBlock({ url: this.httpUrl, chain: this.chain });
+      if (!Number.isInteger(head) || head <= this.lastBlockSeen) return;
+      this.log.info('backfilling missed blocks', { from: this.lastBlockSeen + 1, to: head });
+      await backfillLogs({
+        url: this.httpUrl, chain: this.chain,
+        fromBlock: this.lastBlockSeen, toBlock: head,
+        subs: this._backfillSubs(),
+        onLog: (rawLog, sub) => this._handleLog(rawLog, sub),
+        log: this.log,
+      });
+      this.lastBlockSeen = head;
+    } catch (err) {
+      this.log.warn('backfill failed', { error: err.message });
+    }
   }
 
   start() {
@@ -56,6 +110,7 @@ class BscListener extends EventEmitter {
   stop() {
     this.stopRequested = true;
     if (this.pingTimer) clearInterval(this.pingTimer);
+    if (this.pongTimer) { clearTimeout(this.pongTimer); this.pongTimer = null; }
     if (this.ws) {
       try { this.ws.close(); } catch (_) { /* ignore */ }
     }
@@ -68,15 +123,21 @@ class BscListener extends EventEmitter {
 
     this.ws.on('open', () => {
       this.connected   = true;
+      this.lastConnectedTs = Date.now();
       this.reconnectMs = RECONNECT_INITIAL_MS;
       this.log.info('connected — subscribing to factories');
       this._subscribeAll();
       this._startPing();
+      // B4/F2: recover events emitted while we were disconnected. Runs after
+      // re-subscribe so live + replayed events both flow through _handleLog;
+      // downstream markSeen dedup makes any overlap harmless.
+      this._backfillGap();
       this.emit('connected');
     });
 
     this.ws.on('message', (data) => this._handleMessage(data));
     this.ws.on('error',   (err)  => this.log.warn('socket error', { error: err.message }));
+    this.ws.on('pong',    ()     => this._onPong());
     this.ws.on('close',   (code, reason) => this._handleClose(code, reason?.toString()));
   }
 
@@ -93,6 +154,7 @@ class BscListener extends EventEmitter {
   _handleClose(code, reason) {
     this.connected = false;
     if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+    if (this.pongTimer) { clearTimeout(this.pongTimer); this.pongTimer = null; }
     this.subscriptions.clear();
     this.pendingReqs.clear();
     this.log.warn('socket closed', { code, reason });
@@ -105,8 +167,21 @@ class BscListener extends EventEmitter {
     this.pingTimer = setInterval(() => {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         try { this.ws.ping(); } catch (_) { /* ignore */ }
+        // B4/NF2: arm a pong deadline. A TCP socket can stay "open" while the
+        // peer is gone (no FIN/RST) — without this we'd sit on a dead feed
+        // forever. If no pong lands in time, terminate to force reconnect.
+        if (this.pongTimer) clearTimeout(this.pongTimer);
+        this.pongTimer = setTimeout(() => {
+          this.log.warn('pong timeout — terminating dead socket');
+          try { this.ws.terminate(); } catch (_) { try { this.ws.close(); } catch (__) { /* ignore */ } }
+        }, PONG_TIMEOUT_MS);
+        this.pongTimer.unref?.();
       }
     }, PING_INTERVAL_MS).unref();
+  }
+
+  _onPong() {
+    if (this.pongTimer) { clearTimeout(this.pongTimer); this.pongTimer = null; }
   }
 
   // ─── Subscriptions ────────────────────────────────────────────────────────
@@ -161,12 +236,20 @@ class BscListener extends EventEmitter {
         ? parsePancakeV2(rawLog)
         : parsePancakeV3(rawLog);
       if (!parsed) return;
+      const blockNumber = parseInt(rawLog.blockNumber, 16);
+      // Advance the backfill cursor so a future reconnect knows where to
+      // resume (B4/F2). Live events and replayed events both pass through here.
+      if (Number.isInteger(blockNumber) &&
+          (this.lastBlockSeen == null || blockNumber > this.lastBlockSeen)) {
+        this.lastBlockSeen = blockNumber;
+      }
+      this.lastEventTs = Date.now(); // pipeline-liveness signal (B5/F3)
       this.emit('pool', {
         ...parsed,
         variant     : sub.variant,
         factory     : sub.factory,
         txHash      : rawLog.transactionHash,
-        blockNumber : parseInt(rawLog.blockNumber, 16),
+        blockNumber,
         detectedAt  : new Date().toISOString(),
       });
     } catch (err) {

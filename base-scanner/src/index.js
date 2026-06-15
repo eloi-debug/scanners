@@ -27,6 +27,7 @@ const { sendText }    = require('../../shared/telegram');
 const { createLogger } = require('../../shared/logger');
 const { recordAlert } = require('../../digest/src/recorder');
 const { PriceOracle } = require('../../shared/priceOracle');
+const { getGovernor } = require('../../shared/rpc');
 
 const log = createLogger('base-scanner');
 
@@ -41,6 +42,12 @@ async function main() {
     thresholds: config.thresholds,
   });
 
+  // 0. Pre-create the per-chain CU governor with this process's configured
+  // budget BEFORE any RPC call lazily creates it at the 480 default. Base and
+  // BSC share one Alchemy key (500 CU/s per key); a 240/240 split keeps the
+  // combined draw under the cap. See config.cuBudgetPerSec.
+  getGovernor(config.chain, config.cuBudgetPerSec);
+
   // 1. Storage
   storage = new Storage({
     filePath     : config.paths.seenJson,
@@ -48,8 +55,17 @@ async function main() {
   });
   storage.load();
 
-  // 2. Heartbeat
-  heartbeat = new Heartbeat({ filePath: config.paths.heartbeat, chain: config.chain });
+  // 2. Heartbeat. The liveness closure reads the module-scoped `listener`,
+  // which is created later (step 7) — that's fine because the closure is only
+  // invoked on each _tick(), long after startup wiring completes. This lets
+  // the heartbeat surface pipeline liveness (connected / lastEventTs) so
+  // monitor.js can distinguish "process alive but feed dead" from a real
+  // outage (B5/F3).
+  heartbeat = new Heartbeat({
+    filePath: config.paths.heartbeat,
+    chain   : config.chain,
+    liveness: () => (listener ? listener.liveness() : {}),
+  });
   heartbeat.start();
 
   // 3. Dispatcher (telegram) — wrapped so the digest recorder logs every

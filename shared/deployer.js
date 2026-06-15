@@ -294,8 +294,12 @@ async function analyzeDeployer(chainId, deployerAddress) {
     log.error('all providers failed', {
       chainId, address: deployerAddress, error: providerData.error,
     });
+    // Distinct outage marker: both Alchemy AND Ankr failed, so the neutral 12
+    // score reflects "we couldn't check" — NOT "we checked and it's average".
+    // The pipeline surfaces this as a flag so a reader knows the deployer axis
+    // is unverified. We still never throw; the scanner keeps running.
     return { ageDays: null, priorContracts: null, hasRugHistory: false, score: 12,
-             source: usedSource, error: providerData.error };
+             source: usedSource, error: providerData.error, outage: true };
   }
 
   const ageDays = providerData.ageDays != null ? providerData.ageDays : 0;

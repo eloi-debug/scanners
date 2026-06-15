@@ -70,6 +70,13 @@ const config = Object.freeze({
   dryRun                : boolEnv('DRY_RUN', false),
   logLevel              : process.env.LOG_LEVEL || 'info',
 
+  // Alchemy CU budget (per-second) for THIS process's governor. Base and BSC
+  // share one Alchemy key whose free cap is 500 CU/s PER KEY (not per process).
+  // Two independent 480 CU/s governors sum to 960 CU/s → sustained 429s. We
+  // split the key 240/240 so the combined draw stays under 500. Override via
+  // BASE_CU_BUDGET_PER_SEC if the scanners run on separate keys.
+  cuBudgetPerSec        : intEnv('BASE_CU_BUDGET_PER_SEC', 240),
+
   // Thresholds (PDF defaults for Base)
   thresholds: Object.freeze({
     minLiquidityUsd     : floatEnv('BASE_MIN_LIQUIDITY_USD', 8000),
