@@ -14,6 +14,22 @@ All three are designed to **share a single VM**. They co-tenant cleanly because
 each runs as its own systemd unit and the combined memory footprint is well
 under the e2-small budget.
 
+> **After setup — verify the stack.** Run the read-only health checker
+> [`scripts/verify-stack.sh`](./scripts/verify-stack.sh) to confirm every
+> service is active, all `.env` paths resolve under your OS Login user, the
+> rugscan health endpoint responds, and no stale paths or orphaned units
+> remain:
+>
+> ```bash
+> cd ~/scanners && git pull --ff-only
+> chmod +x scripts/verify-stack.sh
+> ./scripts/verify-stack.sh
+> ```
+>
+> It auto-detects your user/home, so the hardcoded `agencyboldsights` paths in
+> this guide are treated as examples. If your digest unit is named differently,
+> override it: `DIGEST_SVC=scanner-digest.service ./scripts/verify-stack.sh`.
+
 ---
 
 ## Table of contents
