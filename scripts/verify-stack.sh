@@ -33,9 +33,12 @@ RUGSCAN_DIR="${HOME_DIR}/rugscan"
 SOLSCANNER_DIR="${HOME_DIR}/solscanner"
 DIGEST_DB="${SCANNERS_DIR}/digest/data/digest.db"
 
-# Services to check (edit if you bring up more chains)
+# Services to check (edit if you bring up more chains).
+# NOTE: the digest unit on this VM is named digest.service (the repo docs
+# call it scanner-digest.service — adjust DIGEST_SVC if yours differs).
+DIGEST_SVC="${DIGEST_SVC:-digest.service}"
 SERVICES=(
-  scanner-digest.service
+  "$DIGEST_SVC"
   base-scanner.service
   bsc-scanner.service
   rugscan.service
