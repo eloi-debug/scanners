@@ -9,7 +9,9 @@
     "digest:daily": "node src/run.js daily",
     "digest:weekly": "node src/run.js weekly",
     "digest:monthly": "node src/run.js monthly",
-    "tracker:once": "node src/run.js tracker"
+    "digest:hourly_runners": "node src/run.js hourly_runners",
+    "tracker:once": "node src/run.js tracker",
+    "test:hourly": "node scripts/test-hourly-runners.js"
   },
   "dependencies": {
     "better-sqlite3": "^11.3.0",

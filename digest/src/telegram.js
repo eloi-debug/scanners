@@ -19,6 +19,17 @@ const SEND_TIMEOUT_MS    = parseInt(process.env.DIGEST_SEND_TIMEOUT_MS, 10) || 1
 const DRY_RUN            = String(process.env.DRY_RUN || '').toLowerCase() === 'true';
 const MAX_LEN            = 4000;   // a hair under Telegram's 4096
 
+// Hourly-runners channel — separate bot + chat from the main digest so the
+// high-frequency hourly posts don't drown the daily/weekly recap. Tokens are
+// read lazily inside sendHourlyDigest() so a process that only runs the
+// daily digest is never required to set them.
+function _hourlyCreds() {
+  return {
+    botToken: process.env.TELEGRAM_HOURLY_BOT_TOKEN || '',
+    chatId:   process.env.TELEGRAM_HOURLY_CHAT_ID   || '',
+  };
+}
+
 const log = (...args) => console.log('[digest:telegram]', ...args);
 const warn = (...args) => console.warn('[digest:telegram]', ...args);
 
@@ -39,8 +50,9 @@ function splitForTelegram(text) {
   return parts;
 }
 
-async function callTelegram(method, payload) {
-  const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`;
+async function callTelegram(method, payload, botTokenOverride) {
+  const token = botTokenOverride || TELEGRAM_BOT_TOKEN;
+  const url = `https://api.telegram.org/bot${token}/${method}`;
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), SEND_TIMEOUT_MS);
   try {
@@ -61,20 +73,24 @@ async function callTelegram(method, payload) {
 }
 
 /**
- * Send a digest report to Telegram.
+ * Internal: send a single markdown blob to a specific channel with
+ * Markdown→plain-text fallback. Used by both sendDigest() (main channel)
+ * and sendHourlyDigest() (separate channel).
+ *
  * @param {string} markdown
+ * @param {{ botToken:string, chatId:string, channelLabel:string }} target
  * @returns {Promise<{ok:boolean, messages:number, error?:string}>}
  */
-async function sendDigest(markdown) {
+async function _sendMarkdownToChannel(markdown, target) {
   if (DRY_RUN) {
-    log('DRY_RUN — preview:');
+    log(`DRY_RUN (${target.channelLabel}) — preview:`);
     console.log(markdown);
     return { ok: true, messages: 0 };
   }
-  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
+  if (!target.botToken || !target.chatId) {
     return {
       ok: false, messages: 0,
-      error: 'DIGEST_BOT_TOKEN or DIGEST_CHAT_ID not set',
+      error: `${target.channelLabel}: bot token or chat id not set`,
     };
   }
   const parts = splitForTelegram(markdown);
@@ -82,28 +98,64 @@ async function sendDigest(markdown) {
   for (const p of parts) {
     try {
       await callTelegram('sendMessage', {
-        chat_id: TELEGRAM_CHAT_ID,
+        chat_id: target.chatId,
         text: p,
         parse_mode: 'Markdown',
         disable_web_page_preview: true,
-      });
+      }, target.botToken);
     } catch (err) {
-      warn('Markdown send failed, retrying as plain text:', err.message);
-      // Strip basic markdown decorations and retry.
+      warn(`${target.channelLabel}: Markdown send failed, retrying as plain text:`, err.message);
       const plain = p
         .replace(/\*([^*]+)\*/g, '$1')
         .replace(/_([^_]+)_/g, '$1')
         .replace(/`([^`]+)`/g, '$1');
       await callTelegram('sendMessage', {
-        chat_id: TELEGRAM_CHAT_ID,
+        chat_id: target.chatId,
         text: plain,
         disable_web_page_preview: true,
-      });
+      }, target.botToken);
     }
     sent++;
   }
-  log(`sent digest in ${sent} message(s)`);
+  log(`${target.channelLabel}: sent in ${sent} message(s)`);
   return { ok: true, messages: sent };
 }
 
-module.exports = { sendDigest, splitForTelegram };
+/**
+ * Send a digest report to the main DIGEST_* Telegram channel
+ * (daily/weekly/monthly/etc.).
+ *
+ * @param {string} markdown
+ * @returns {Promise<{ok:boolean, messages:number, error?:string}>}
+ */
+async function sendDigest(markdown) {
+  return _sendMarkdownToChannel(markdown, {
+    botToken: TELEGRAM_BOT_TOKEN,
+    chatId:   TELEGRAM_CHAT_ID,
+    channelLabel: 'digest',
+  });
+}
+
+/**
+ * Send the hourly-runners report to the dedicated
+ * TELEGRAM_HOURLY_BOT_TOKEN / TELEGRAM_HOURLY_CHAT_ID channel.
+ *
+ * Empty/missing markdown ⇒ silent skip (per Eloi's "no spam" rule).
+ *
+ * @param {string} markdown
+ * @returns {Promise<{ok:boolean, messages:number, error?:string, skipped?:boolean}>}
+ */
+async function sendHourlyDigest(markdown) {
+  if (!markdown || !markdown.trim()) {
+    log('hourly: no runners this hour — silent skip');
+    return { ok: true, messages: 0, skipped: true };
+  }
+  const creds = _hourlyCreds();
+  return _sendMarkdownToChannel(markdown, {
+    botToken: creds.botToken,
+    chatId:   creds.chatId,
+    channelLabel: 'hourly',
+  });
+}
+
+module.exports = { sendDigest, sendHourlyDigest, splitForTelegram };
