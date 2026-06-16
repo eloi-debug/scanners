@@ -7,7 +7,20 @@
  * athMultiple ≥ HOURLY_RUNNERS_THRESHOLD_X (default 2.0). When the input
  * is empty the caller silent-skips (no message at all — see run.js).
  *
- * Per Eloi's spec we show three columns for every runner:
+ * Layout (age-bucket revamp):
+ *   The list is grouped into four age buckets so the "act now" tokens
+ *   surface first and old survivors are corralled at the bottom. Inside
+ *   each bucket we sort by `pctFromAlert` desc (highest live return first)
+ *   and append a state tag derived from `pctFromAlert`:
+ *
+ *     [runner 🟢]  pctFromAlert >= +200%
+ *     [cooling 🔵] -50% < pctFromAlert < +200%
+ *     [rugged 🔴]  pctFromAlert <= -50%
+ *
+ *   The tag is computed from `pctFromAlert` (PnL vs alert) on purpose —
+ *   that is the column a holder actually cares about, not the peak.
+ *
+ * Each token row still shows three metric columns:
  *   col 1: ATH multiple since alert   (e.g. "4.2x peak")
  *   col 2: current % from alert       (e.g. "now +315%")
  *   col 3: 24h % from DexScreener     (e.g. "24h +88%")
@@ -67,6 +80,44 @@ function shortAddr(addr) {
   return `${addr.slice(0, 4)}…${addr.slice(-4)}`;
 }
 
+// ─── Bucket + tag helpers ───────────────────────────────────────────────────
+
+// Bucket definitions in display order. `maxH` is exclusive; the last
+// bucket has maxH=Infinity so everything >=12h funnels into it.
+//
+// Spec note: the requested four buckets jump from "6-12h" straight to
+// "24h+". To avoid silently dropping the 12-24h band we route those
+// tokens into the long-tail bucket (its label stays "24h+" as Eloi
+// requested) — keeps the digest output complete.
+const AGE_BUCKETS = [
+  { key: '0-1h',  label: '0–1h · Fresh migrations', maxH: 1 },
+  { key: '1-6h',  label: '1–6h · Early runners',    maxH: 6 },
+  { key: '6-12h', label: '6–12h · Mid-cycle',       maxH: 12 },
+  { key: '24h+',  label: '24h+ · Survivors',        maxH: Infinity },
+];
+
+function bucketAge(ageHours) {
+  if (!Number.isFinite(ageHours) || ageHours < 0) return '24h+';
+  for (const b of AGE_BUCKETS) {
+    if (ageHours < b.maxH) return b.key;
+  }
+  return '24h+';
+}
+
+function ageHoursFromDetected(detectedAt, nowMs = Date.now()) {
+  if (!detectedAt) return Infinity;
+  const t = Date.parse(detectedAt);
+  if (!Number.isFinite(t)) return Infinity;
+  return Math.max(0, (nowMs - t) / 3600_000);
+}
+
+function tagFromNowPct(nowPct) {
+  if (!Number.isFinite(nowPct)) return '[cooling 🔵]';
+  if (nowPct >= 200) return '[runner 🟢]';
+  if (nowPct <= -50) return '[rugged 🔴]';
+  return '[cooling 🔵]';
+}
+
 function dexscreenerLink(chain, pair) {
   if (!pair) return '';
   return `https://dexscreener.com/${chain}/${pair}`;
@@ -96,29 +147,51 @@ function renderHourlyDigest(runners, opts = {}) {
   const nowMs = opts.nowMs ?? Date.now();
   const headerTime = fmtTimestamp(nowMs);
 
+  // Group runners by age bucket, then sort each group by pctFromAlert desc.
+  const groups = new Map(AGE_BUCKETS.map((b) => [b.key, []]));
+  for (const r of runners) {
+    const ageH = ageHoursFromDetected(r.detectedAt, nowMs);
+    const key = bucketAge(ageH);
+    groups.get(key).push(r);
+  }
+  for (const arr of groups.values()) {
+    arr.sort((a, b) => {
+      const av = Number.isFinite(a.pctFromAlert) ? a.pctFromAlert : -Infinity;
+      const bv = Number.isFinite(b.pctFromAlert) ? b.pctFromAlert : -Infinity;
+      return bv - av;
+    });
+  }
+
   const lines = [];
   lines.push(`🏃 *Hourly Solana runners* · ${headerTime} ${TZ_LABEL}`);
   lines.push(`_${runners.length} token${runners.length === 1 ? '' : 's'} ≥ ${fmtMultiple(thresholdX)} ATH since alert_`);
-  lines.push('');
 
-  runners.forEach((r, i) => {
-    const idx = i + 1;
-    const sym = safeText(r.symbol) || safeText(r.name) || shortAddr(r.tokenAddress);
-    const link = dexscreenerLink(r.chain, r.pairAddress);
-    const headLabel = link
-      ? `[${sym}](${link})`
-      : `\`${sym}\``;
+  for (const bucket of AGE_BUCKETS) {
+    const arr = groups.get(bucket.key);
+    if (!arr || arr.length === 0) continue;        // skip empty buckets entirely
 
-    // Row 1 — symbol + 3 metric columns
-    lines.push(
-      `${idx}. *${headLabel}*  ` +
-      `${fmtMultiple(r.athMultiple)} peak  ·  ` +
-      `now ${fmtPct(r.pctFromAlert)}  ·  ` +
-      `24h ${fmtPct(r.pctFromH24Open)}`
-    );
-    // Row 2 — short addr + age. Indented for visual grouping.
-    lines.push(`   \`${shortAddr(r.tokenAddress)}\` · alerted ${fmtAge(r.detectedAt, nowMs)}`);
-  });
+    lines.push('');
+    lines.push(`*${bucket.label}*`);
+
+    for (const r of arr) {
+      const sym = safeText(r.symbol) || safeText(r.name) || shortAddr(r.tokenAddress);
+      const link = dexscreenerLink(r.chain, r.pairAddress);
+      const headLabel = link
+        ? `[${sym}](${link})`
+        : `\`${sym}\``;
+      const tag = tagFromNowPct(r.pctFromAlert);
+
+      // Row 1 — symbol + peak + tag
+      lines.push(`*${headLabel}* — ${fmtMultiple(r.athMultiple)} peak  ${tag}`);
+      // Row 2 — three metric columns
+      lines.push(
+        `   now ${fmtPct(r.pctFromAlert)}  ·  ` +
+        `24h ${fmtPct(r.pctFromH24Open)}`
+      );
+      // Row 3 — short addr + age
+      lines.push(`   \`${shortAddr(r.tokenAddress)}\` · alerted ${fmtAge(r.detectedAt, nowMs)}`);
+    }
+  }
 
   return lines.join('\n');
 }
@@ -131,4 +204,8 @@ module.exports = {
   fmtAge,
   fmtTimestamp,
   shortAddr,
+  bucketAge,
+  tagFromNowPct,
+  ageHoursFromDetected,
+  AGE_BUCKETS,
 };

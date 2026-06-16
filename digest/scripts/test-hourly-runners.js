@@ -38,6 +38,9 @@ const {
   fmtPct,
   fmtAge,
   shortAddr,
+  bucketAge,
+  tagFromNowPct,
+  ageHoursFromDetected,
 } = require('../src/hourlyDigest');
 
 // ─── computeMetrics ──────────────────────────────────────────────────────────
@@ -247,8 +250,132 @@ test('renderHourlyDigest: includes all 3 metric columns per row', () => {
   assert.match(md, /24h \+250%/);
   // header
   assert.match(md, /Hourly Solana runners/);
+  // bucket header for a 2h-old alert
+  assert.match(md, /1–6h · Early runners/);
+  // tag derived from pctFromAlert=250 (>=200) → runner 🟢
+  assert.match(md, /\[runner 🟢\]/);
   // short address (first 4 … last 4 per shortAddr())
   assert.match(md, /AaaS…int1/);
+});
+
+// ─── Bucket + tag pure helpers ────────────────────────────────────────────────
+
+test('bucketAge: boundaries are exclusive at the top', () => {
+  assert.strictEqual(bucketAge(0),    '0-1h');
+  assert.strictEqual(bucketAge(0.99), '0-1h');
+  assert.strictEqual(bucketAge(1),    '1-6h');     // exactly 1h → next bucket
+  assert.strictEqual(bucketAge(5.5),  '1-6h');
+  assert.strictEqual(bucketAge(6),    '6-12h');
+  assert.strictEqual(bucketAge(11.99),'6-12h');
+  assert.strictEqual(bucketAge(12),   '24h+');
+  assert.strictEqual(bucketAge(48),   '24h+');
+  // garbage in → long-tail, never crash
+  assert.strictEqual(bucketAge(NaN),  '24h+');
+  assert.strictEqual(bucketAge(-1),   '24h+');
+});
+
+test('tagFromNowPct: 3-band thresholds', () => {
+  assert.strictEqual(tagFromNowPct(500),   '[runner 🟢]');
+  assert.strictEqual(tagFromNowPct(200),   '[runner 🟢]');   // boundary → runner
+  assert.strictEqual(tagFromNowPct(199.9), '[cooling 🔵]');
+  assert.strictEqual(tagFromNowPct(0),     '[cooling 🔵]');
+  assert.strictEqual(tagFromNowPct(-49.9), '[cooling 🔵]');
+  assert.strictEqual(tagFromNowPct(-50),   '[rugged 🔴]');   // boundary → rugged
+  assert.strictEqual(tagFromNowPct(-95),   '[rugged 🔴]');
+  // null/NaN fall back to cooling so we never render an empty tag
+  assert.strictEqual(tagFromNowPct(null),  '[cooling 🔵]');
+  assert.strictEqual(tagFromNowPct(NaN),   '[cooling 🔵]');
+});
+
+test('ageHoursFromDetected: returns hours diff, Infinity on bad input', () => {
+  const now = Date.parse('2026-06-15T12:00:00Z');
+  const t30m = new Date(now - 30 * 60_000).toISOString();
+  const t2h  = new Date(now -  2 * 3600_000).toISOString();
+  assert.ok(Math.abs(ageHoursFromDetected(t30m, now) - 0.5) < 1e-9);
+  assert.ok(Math.abs(ageHoursFromDetected(t2h,  now) - 2.0) < 1e-9);
+  assert.strictEqual(ageHoursFromDetected(null,        now), Infinity);
+  assert.strictEqual(ageHoursFromDetected('not-a-date', now), Infinity);
+});
+
+test('renderHourlyDigest: groups by age bucket, sorts by pctFromAlert desc inside each', () => {
+  const now = Date.parse('2026-06-15T12:00:00Z');
+  const iso = (msAgo) => new Date(now - msAgo).toISOString();
+
+  const runners = [
+    // 0-1h bucket — two tokens, expect FRESH_HOT before FRESH_COOL by nowPct
+    { tokenAddress: 'F1', pairAddress: 'p1', chain: 'solana', symbol: 'FRESH_COOL',
+      detectedAt: iso(30 * 60_000), athMultiple: 2.5, pctFromAlert: 50,  pctFromH24Open: 40 },
+    { tokenAddress: 'F2', pairAddress: 'p2', chain: 'solana', symbol: 'FRESH_HOT',
+      detectedAt: iso(20 * 60_000), athMultiple: 3.5, pctFromAlert: 280, pctFromH24Open: 310 },
+    // 1-6h
+    { tokenAddress: 'E1', pairAddress: 'p3', chain: 'solana', symbol: 'EARLY',
+      detectedAt: iso(3 * 3600_000), athMultiple: 4.0, pctFromAlert: 100, pctFromH24Open: 80 },
+    // 6-12h — negative now% → rugged tag
+    { tokenAddress: 'M1', pairAddress: 'p4', chain: 'solana', symbol: 'MIDRUG',
+      detectedAt: iso(8 * 3600_000), athMultiple: 6.0, pctFromAlert: -80, pctFromH24Open: -85 },
+    // 24h+ survivor
+    { tokenAddress: 'S1', pairAddress: 'p5', chain: 'solana', symbol: 'SURVIVOR',
+      detectedAt: iso(28 * 3600_000), athMultiple: 9.0, pctFromAlert: 130, pctFromH24Open: 110 },
+  ];
+
+  const md = renderHourlyDigest(runners, { thresholdX: 2.0, nowMs: now });
+
+  // All four bucket headers present (in order)
+  const lines = md.split('\n');
+  const headerOrder = [
+    '*0–1h · Fresh migrations*',
+    '*1–6h · Early runners*',
+    '*6–12h · Mid-cycle*',
+    '*24h+ · Survivors*',
+  ];
+  let cursor = 0;
+  for (const h of headerOrder) {
+    const idx = lines.indexOf(h, cursor);
+    assert.ok(idx >= 0, `missing bucket header "${h}"`);
+    cursor = idx + 1;
+  }
+
+  // Within 0-1h: HOT (280%) comes before COOL (50%)
+  const hotIdx  = lines.findIndex((l) => l.includes('FRESH_HOT'));
+  const coolIdx = lines.findIndex((l) => l.includes('FRESH_COOL'));
+  assert.ok(hotIdx >= 0 && coolIdx >= 0);
+  assert.ok(hotIdx < coolIdx, 'expected FRESH_HOT before FRESH_COOL inside 0-1h bucket');
+
+  // Tag derivation per token
+  const hotLine = lines.find((l) => l.includes('FRESH_HOT'));
+  assert.match(hotLine,  /\[runner 🟢\]/);
+  const coolLine = lines.find((l) => l.includes('FRESH_COOL'));
+  assert.match(coolLine, /\[cooling 🔵\]/);
+  const rugLine = lines.find((l) => l.includes('MIDRUG'));
+  assert.match(rugLine,  /\[rugged 🔴\]/);
+});
+
+test('renderHourlyDigest: empty buckets are skipped (header NOT emitted)', () => {
+  const now = Date.parse('2026-06-15T12:00:00Z');
+  const iso = (msAgo) => new Date(now - msAgo).toISOString();
+  // Only a single survivor — the other three buckets must be absent.
+  const md = renderHourlyDigest([{
+    tokenAddress: 'S1', pairAddress: 'p5', chain: 'solana', symbol: 'SURVIVOR',
+    detectedAt: iso(28 * 3600_000),
+    athMultiple: 9.0, pctFromAlert: 130, pctFromH24Open: 110,
+  }], { thresholdX: 2.0, nowMs: now });
+
+  assert.match(md, /24h\+ · Survivors/);
+  assert.ok(!md.includes('0–1h · Fresh migrations'), '0-1h bucket should be hidden');
+  assert.ok(!md.includes('1–6h · Early runners'),    '1-6h bucket should be hidden');
+  assert.ok(!md.includes('6–12h · Mid-cycle'),       '6-12h bucket should be hidden');
+});
+
+test('renderHourlyDigest: 12-24h band funnels into 24h+ bucket (spec gap)', () => {
+  const now = Date.parse('2026-06-15T12:00:00Z');
+  const iso = (msAgo) => new Date(now - msAgo).toISOString();
+  const md = renderHourlyDigest([{
+    tokenAddress: 'T1', pairAddress: 'p1', chain: 'solana', symbol: 'TWEENIE',
+    detectedAt: iso(18 * 3600_000),   // 18h — falls in the spec's gap
+    athMultiple: 3.0, pctFromAlert: 50, pctFromH24Open: 60,
+  }], { thresholdX: 2.0, nowMs: now });
+  assert.match(md, /24h\+ · Survivors/);
+  assert.match(md, /TWEENIE/);
 });
 
 test('renderHourlyDigest: gracefully shows — for missing pctFromH24Open', () => {
