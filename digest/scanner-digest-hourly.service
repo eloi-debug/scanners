@@ -1,0 +1,21 @@
+[Unit]
+Description=Scanner digest — hourly Solana runners report (one-shot)
+After=network-online.target scanner-digest.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=agencyboldsights
+WorkingDirectory=/home/agencyboldsights/scanners/digest
+EnvironmentFile=/home/agencyboldsights/scanners/digest/.env
+ExecStart=/usr/bin/node src/run.js hourly_runners
+
+# Hardening (mild — DB read + outbound network only)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/agencyboldsights/scanners/digest/data
+
+StandardOutput=journal
+StandardError=journal

@@ -323,7 +323,26 @@ DIGEST_CHAT_ID=...
 DIGEST_DB_PATH=/home/agencyboldsights/scanners/digest/data/digest.db
 TRACKER_HORIZON_HOURS=48
 TRACKER_INTERVAL_MS=3600000
+
+# --- Hourly runners digest (optional; posts to a SEPARATE Telegram
+# channel so the high-frequency hourly notes don't drown the daily/weekly
+# recap). Leave both blank to disable — the hourly job will silent-skip.
+TELEGRAM_HOURLY_BOT_TOKEN=          # NEW BotFather token (do NOT reuse DIGEST_BOT_TOKEN)
+TELEGRAM_HOURLY_CHAT_ID=            # chat id of the new channel (e.g. -1001234567890)
+HOURLY_RUNNERS_THRESHOLD_X=2.0      # ≥2x ATH-since-alert to qualify as a runner
+HOURLY_RUNNERS_LOOKBACK_H=24        # how far back to scan the alerts table
+HOURLY_RUNNERS_TZ_LABEL=UTC         # only affects the header timestamp label
 ```
+
+#### Creating the hourly-runners Telegram channel
+
+1. In Telegram: **New Channel** → name it (e.g. “Solscanner — Hourly Runners”) → set to **Private**.
+2. Open the channel → **Manage channel → Administrators → Add Administrator** → search for the new bot → grant **Post Messages** at minimum.
+3. Get the channel’s chat id: post a placeholder message in the channel, then run
+   `curl -s "https://api.telegram.org/bot$TELEGRAM_HOURLY_BOT_TOKEN/getUpdates" | python3 -m json.tool` — the negative integer under `channel_post.chat.id` is your `TELEGRAM_HOURLY_CHAT_ID`.
+4. **Never reuse the daily digest bot token here.** Use a fresh token from
+   `@BotFather` so a credential leak on one channel can't compromise the
+   other.
 
 ### Per-chain scanner (.env in each `<chain>-scanner/` dir)
 
@@ -372,7 +391,7 @@ cd ~/scanners
 # Install units
 sudo cp base-scanner/deploy/base-scanner.service /etc/systemd/system/
 sudo cp bsc-scanner/deploy/bsc-scanner.service   /etc/systemd/system/
-sudo cp digest/deploy/scanner-digest.service     /etc/systemd/system/
+sudo cp digest/digest.service                    /etc/systemd/system/scanner-digest.service
 
 # Reload + enable + start
 sudo systemctl daemon-reload
@@ -383,6 +402,33 @@ sudo systemctl enable --now scanner-digest.service
 
 Repeat for `hyperliquid-scanner`, `ton-scanner`, `tron-scanner` when you're
 ready to bring them up. Each follows the exact same pattern.
+
+### Hourly runners timer (optional, separate Telegram channel)
+
+If you populated the `TELEGRAM_HOURLY_*` env vars in `digest/.env`, install
+the one-shot service + hourly timer:
+
+```bash
+sudo cp ~/scanners/digest/scanner-digest-hourly.service /etc/systemd/system/
+sudo cp ~/scanners/digest/scanner-digest-hourly.timer   /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now scanner-digest-hourly.timer
+
+# Preview the message without sending (no Telegram call):
+cd ~/scanners/digest && DRY_RUN=true node src/run.js hourly_runners
+
+# Fire one for real, on demand:
+cd ~/scanners/digest && node src/run.js hourly_runners
+
+# Inspect the timer / next firing
+systemctl list-timers scanner-digest-hourly.timer --no-pager
+```
+
+The timer fires at `:00` of every hour (UTC on the VM, with a 30-second
+randomised jitter so we don't hammer DexScreener at exactly the same
+instant every hour). Hours with no qualifying runners **silent-skip** —
+no message is posted at all. To disable the hourly digest temporarily:
+`sudo systemctl disable --now scanner-digest-hourly.timer`.
 
 ---
 

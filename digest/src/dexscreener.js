@@ -73,10 +73,15 @@ async function _get(url) {
 function _normalisePair(p) {
   if (!p) return null;
   return {
-    priceUsd     : p.priceUsd != null ? Number(p.priceUsd) : null,
-    liquidityUsd : p.liquidity?.usd ?? null,
-    volume5mUsd  : p.volume?.m5 ?? null,
-    volume24hUsd : p.volume?.h24 ?? null,
+    priceUsd          : p.priceUsd != null ? Number(p.priceUsd) : null,
+    liquidityUsd      : p.liquidity?.usd ?? null,
+    volume5mUsd       : p.volume?.m5 ?? null,
+    volume24hUsd      : p.volume?.h24 ?? null,
+    // priceChange.h24 is what DexScreener trending uses for "% 24h". It's
+    // already expressed as a percentage (e.g. 142.7 = +142.7%). The hourly
+    // runners digest surfaces this as the "% from 24h open" column. Older
+    // tracker callers ignore extra keys, so this is additive-safe.
+    priceChangeH24Pct : p.priceChange?.h24 != null ? Number(p.priceChange.h24) : null,
   };
 }
 

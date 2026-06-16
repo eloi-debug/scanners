@@ -1,0 +1,14 @@
+[Unit]
+Description=Run scanner-digest-hourly.service every hour on the hour
+
+[Timer]
+# Fire at :00 of every hour (UTC on the VM). RandomizedDelaySec keeps us
+# from hammering DexScreener at the exact same instant every hour.
+OnCalendar=hourly
+RandomizedDelaySec=30
+# If the VM was down at fire time, run as soon as it comes back up.
+Persistent=true
+Unit=scanner-digest-hourly.service
+
+[Install]
+WantedBy=timers.target
