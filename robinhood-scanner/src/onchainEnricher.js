@@ -195,9 +195,9 @@ async function enrichOnchain({
     baseToken       : { address: tokAddr, symbol, name, decimals: tokDec },
     quoteToken      : { address: quoteAddr, decimals: quoteDec },
     links: {
-      dexscreener : `https://dexscreener.com/robinhoodchain/${poolAddr}`,
-      chart       : `https://dexscreener.com/robinhoodchain/${poolAddr}?chart=1`,
-      explorer    : `https://explorer.robinhoodchain.io/token/${tokAddr}`,
+      dexscreener : `https://dexscreener.com/robinhood/${poolAddr}`,
+      chart       : `https://dexscreener.com/robinhood/${poolAddr}?chart=1`,
+      explorer    : `https://robinhoodchain.blockscout.com/token/${tokAddr}`,
     },
     holders : { count: null, topNShare: null, topAddresses: [] },
   };
