@@ -74,14 +74,17 @@ class Pipeline {
     const t = this.config.thresholds;
 
     const enrichOpts = { chain: CHAIN, url: this.alchemyUrl, oracle: this.oracle, pool, tokenAddress, token0, token1, variant, blockNumber };
-    let enr = await enrichOnchain(enrichOpts);
-
     const retryMs       = this.config.enrichRetryMs       || 0;
     const retryAttempts = this.config.enrichRetryAttempts || 0;
+    const runEnrich = async () => {
+      try { return await enrichOnchain(enrichOpts); }
+      catch (err) { return { ok: false, reason: `rpc_error:${err.message}` }; }
+    };
+    let enr = await runEnrich();
     for (let attempt = 1; !enr.ok && retryMs > 0 && attempt <= retryAttempts; attempt++) {
       this.log.info('enrich miss — retrying', { pool, reason: enr.reason, retryMs, attempt, maxAttempts: retryAttempts });
       await new Promise((r) => setTimeout(r, retryMs));
-      enr = await enrichOnchain(enrichOpts);
+      enr = await runEnrich();
     }
     if (!enr.ok) { this.log.info('reject: enrichment miss', { pool, reason: enr.reason }); return; }
 
