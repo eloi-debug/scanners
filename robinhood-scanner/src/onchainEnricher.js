@@ -137,7 +137,7 @@ async function enrichOnchain({
   if (quoteUsd == null) return { ok: false, reason: 'oracle_no_quote' };
   const liquidityUsd = quoteUsd * 2;
 
-  // ─── Recent swap activity (last ~10 blocks = ~20s) ───────────────────────
+  // ─── Recent swap activity (last 300 blocks ≈ 30s at 100ms/block) ─────────
   let volumeUsd = 0;
   let txns      = 0;
   for (const lg of swapLogs) {
