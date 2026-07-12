@@ -29,6 +29,7 @@ const CHAIN_EMOJI = {
   hyperliquid : '⚫',
   ton         : '💎',
   tron        : '🔴',
+  robinhood   : '🏹',
 };
 
 const CHAIN_LABEL = {
@@ -37,6 +38,7 @@ const CHAIN_LABEL = {
   hyperliquid : 'Hyperliquid',
   ton         : 'TON',
   tron        : 'Tron',
+  robinhood   : 'Robinhood Chain',
 };
 
 // ─── Throttling ──────────────────────────────────────────────────────────────
