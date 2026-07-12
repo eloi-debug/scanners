@@ -20,7 +20,7 @@ const { validateAlert }   = require('../../shared/alertSchema');
 const { enrichOnchain }   = require('./onchainEnricher');
 
 const CHAIN    = 'robinhood';
-const EXPLORER = 'https://explorer.robinhoodchain.io';
+const EXPLORER = 'https://robinhoodchain.blockscout.com';
 
 class Pipeline {
   constructor({ config, storage, dispatch, oracle, alchemyUrl }) {
