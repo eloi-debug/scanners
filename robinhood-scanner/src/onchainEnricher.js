@@ -102,9 +102,14 @@ async function enrichOnchain({
   if (!symbol) return { ok: false, reason: 'no_token_metadata' };
 
   // ─── BATCH 2: reserves + recent swap logs ────────────────────────────────
+  // Robinhood Chain (Arbitrum Orbit) blocks are ~100ms (measured live), not ~2s like Base.
+  // Sample ~30s of history and report the true window so the pipeline's 5-min
+  // extrapolation uses the right multiplier.
+  const SAMPLE_BLOCKS     = 300;   // ≈30s at 100ms/block
+  const SAMPLE_WINDOW_SEC = 30;
   const latestBlockHex = await alchemyRpc({ url, chain, method: 'eth_blockNumber', params: [] });
   const latestBlock    = parseInt(latestBlockHex, 16);
-  const fromBlock      = Math.max(0, latestBlock - 9);
+  const fromBlock      = Math.max(0, latestBlock - (SAMPLE_BLOCKS - 1));
   const fromBlockHex   = '0x' + fromBlock.toString(16);
   const toBlockHex     = '0x' + latestBlock.toString(16);
   const swapTopic      = variant === 'uniswap-v2' ? TOPIC_SWAP_V2 : TOPIC_SWAP_V3;
@@ -132,7 +137,7 @@ async function enrichOnchain({
   if (quoteUsd == null) return { ok: false, reason: 'oracle_no_quote' };
   const liquidityUsd = quoteUsd * 2;
 
-  // ─── Recent swap activity (last ~10 blocks = ~20s) ───────────────────────
+  // ─── Recent swap activity (last 300 blocks ≈ 30s at 100ms/block) ─────────
   let volumeUsd = 0;
   let txns      = 0;
   for (const lg of swapLogs) {
@@ -183,7 +188,7 @@ async function enrichOnchain({
     liquidityUsd,
     volume5mUsd     : sawAnyLogs ? volumeUsd : null,
     txns5m          : sawAnyLogs ? txns      : null,
-    volumeWindowSec : 20,
+    volumeWindowSec : SAMPLE_WINDOW_SEC,
     priceUsd,
     ageMinutes      : ageMin,
     pairCreatedAtMs : blockTs * 1000,

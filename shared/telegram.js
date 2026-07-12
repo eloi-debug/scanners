@@ -21,7 +21,7 @@ const log = createLogger('telegram');
 const API_BASE        = 'https://api.telegram.org';
 const DEFAULT_THROTTLE_MS = parseInt(process.env.TELEGRAM_THROTTLE_MS, 10) || 600;
 const SEND_TIMEOUT_MS = parseInt(process.env.TELEGRAM_TIMEOUT_MS, 10) || 8000;
-const DRY_RUN         = String(process.env.DRY_RUN || '').trim().toLowerCase() === 'true';
+const DRY_RUN         = ['1', 'true'].includes(String(process.env.DRY_RUN || '').trim().toLowerCase());
 
 const CHAIN_EMOJI = {
   base        : '🔵',
@@ -29,6 +29,7 @@ const CHAIN_EMOJI = {
   hyperliquid : '⚫',
   ton         : '💎',
   tron        : '🔴',
+  robinhood   : '🏹',
 };
 
 const CHAIN_LABEL = {
@@ -37,6 +38,7 @@ const CHAIN_LABEL = {
   hyperliquid : 'Hyperliquid',
   ton         : 'TON',
   tron        : 'Tron',
+  robinhood   : 'Robinhood Chain',
 };
 
 // ─── Throttling ──────────────────────────────────────────────────────────────

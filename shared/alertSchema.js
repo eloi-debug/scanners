@@ -34,7 +34,7 @@
  *   }
  */
 
-const CHAINS = new Set(['base', 'bsc', 'hyperliquid', 'ton', 'tron']);
+const CHAINS = new Set(['base', 'bsc', 'hyperliquid', 'ton', 'tron', 'robinhood']);
 
 function isFiniteNum(v) {
   return typeof v === 'number' && Number.isFinite(v);

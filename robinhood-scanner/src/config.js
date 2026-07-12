@@ -63,7 +63,9 @@ const config = Object.freeze({
   logLevel : process.env.LOG_LEVEL || 'info',
 
   // Alchemy CU budget per second for this process's governor.
-  cuBudgetPerSec : intEnv('ROBINHOOD_CU_BUDGET_PER_SEC', 240),
+  // Raised 240 -> 400 for this chain's throughput (~325 new pools/hour); reduces
+  // 429/timeout pressure. Env ROBINHOOD_CU_BUDGET_PER_SEC still overrides.
+  cuBudgetPerSec : intEnv('ROBINHOOD_CU_BUDGET_PER_SEC', 400),
 
   // Thresholds
   thresholds: Object.freeze({
@@ -80,7 +82,6 @@ const config = Object.freeze({
   indexerLagMs        : intEnv('ROBINHOOD_INDEXER_LAG_MS',        90_000),
   enrichRetryMs       : intEnv('ROBINHOOD_ENRICH_RETRY_MS',       120_000),
   enrichRetryAttempts : intEnv('ROBINHOOD_ENRICH_RETRY_ATTEMPTS', 2),
-  evaluationDelayMs   : intEnv('ROBINHOOD_EVALUATION_DELAY_MS',   90_000),
   cooldownHours       : intEnv('ROBINHOOD_COOLDOWN_HOURS',        24),
 
   // High-conviction master feed
