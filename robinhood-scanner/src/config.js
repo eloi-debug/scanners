@@ -82,7 +82,6 @@ const config = Object.freeze({
   indexerLagMs        : intEnv('ROBINHOOD_INDEXER_LAG_MS',        90_000),
   enrichRetryMs       : intEnv('ROBINHOOD_ENRICH_RETRY_MS',       120_000),
   enrichRetryAttempts : intEnv('ROBINHOOD_ENRICH_RETRY_ATTEMPTS', 2),
-  evaluationDelayMs   : intEnv('ROBINHOOD_EVALUATION_DELAY_MS',   90_000),
   cooldownHours       : intEnv('ROBINHOOD_COOLDOWN_HOURS',        24),
 
   // High-conviction master feed
