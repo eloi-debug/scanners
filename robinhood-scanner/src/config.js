@@ -63,7 +63,9 @@ const config = Object.freeze({
   logLevel : process.env.LOG_LEVEL || 'info',
 
   // Alchemy CU budget per second for this process's governor.
-  cuBudgetPerSec : intEnv('ROBINHOOD_CU_BUDGET_PER_SEC', 240),
+  // Raised 240 -> 400 for this chain's throughput (~325 new pools/hour); reduces
+  // 429/timeout pressure. Env ROBINHOOD_CU_BUDGET_PER_SEC still overrides.
+  cuBudgetPerSec : intEnv('ROBINHOOD_CU_BUDGET_PER_SEC', 400),
 
   // Thresholds
   thresholds: Object.freeze({
