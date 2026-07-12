@@ -71,7 +71,7 @@ const CHAINS = Object.freeze({
     usdcDecimals     : 6,
     factory          : '0x1f7d7550b1b028f7571e69a784071f0205fd2efa', // Uniswap v3
     fee              : 500,
-    fallbackUsdPrice : 3800,
+    fallbackUsdPrice : 1800, // ≈ verified ~$1817 ETH; avoids 2.1x overvaluation on stale oracle
   },
 });
 
@@ -94,26 +94,35 @@ async function resolvePool({ url, chain, cfg }) {
   if (!cfg.factory) throw new Error(`priceOracle: no factory or override for ${chain}`);
 
   // factory.getPool(tokenA, tokenB, fee) — order of tokenA/tokenB is
-  // unimportant; factory normalises (smaller address first).
+  // unimportant; factory normalises (smaller address first). Try the
+  // configured fee tier first, then fall back across the common tiers so a
+  // drained/missing pool at one tier doesn't force the hardcoded fallback price.
   const a = cfg.wnative;
   const b = cfg.usdc;
-  const callData =
-    SEL_GET_POOL +
-    padAddr(a) +
-    padAddr(b) +
-    padUint(cfg.fee);
+  const fees = [cfg.fee, 500, 3000, 10000, 100].filter(
+    (f, i, arr) => f != null && arr.indexOf(f) === i,
+  );
 
-  const r = await alchemyRpc({
-    url, chain,
-    method: 'eth_call',
-    params: [{ to: cfg.factory, data: callData }, 'latest'],
-  });
-  if (!r || r === '0x' || r === '0x' + '00'.repeat(32)) {
-    throw new Error(`priceOracle: factory.getPool returned zero for ${chain}`);
+  for (const fee of fees) {
+    const callData =
+      SEL_GET_POOL +
+      padAddr(a) +
+      padAddr(b) +
+      padUint(fee);
+
+    const r = await alchemyRpc({
+      url, chain,
+      method: 'eth_call',
+      params: [{ to: cfg.factory, data: callData }, 'latest'],
+    });
+    if (r && r !== '0x' && r !== '0x' + '00'.repeat(32)) {
+      // Last 20 bytes of the 32-byte word.
+      const pool = '0x' + r.slice(-40);
+      if (fee !== cfg.fee) log.info('oracle resolved via fallback fee tier', { chain, fee });
+      return pool.toLowerCase();
+    }
   }
-  // Last 20 bytes of the 32-byte word.
-  const pool = '0x' + r.slice(-40);
-  return pool.toLowerCase();
+  throw new Error(`priceOracle: factory.getPool returned zero for ${chain} across fee tiers ${fees.join(',')}`);
 }
 
 // ─── Determine token ordering inside the pool ───────────────────────────
